@@ -76,6 +76,38 @@ def test_media_console_page_links_to_pipeline(client):
     assert "前往内容流水线" in body
 
 
+def test_pipeline_page_offers_brief_language(client):
+    """brief 表单要能选正文语言：英语（默认）/中文，并说明 VK 固定俄语。"""
+    body = client.get("/pipeline").text
+
+    assert "id=\"f-language\"" in body
+    assert "正文语言" in body
+    assert "VK 固定俄语" in body
+    assert 'body.language = language' in body
+
+
+def test_pipeline_page_offers_brief_language(client):
+    """brief 表单要能选正文语言：英语（默认）/中文，并说明 VK 固定俄语。"""
+    body = client.get("/pipeline").text
+
+    assert "id=\"f-language\"" in body
+    assert "正文语言" in body
+    assert "VK 固定俄语" in body
+    assert 'body.language = language' in body
+
+
+
+
+def test_pipeline_page_offers_bilingual_brief(client):
+    body = client.get("/pipeline").text
+
+    assert 'id="f-bilingual"' in body
+    assert 'id="f-bilingual-a"' in body
+    assert 'id="f-bilingual-b"' in body
+    assert "双语帖" in body
+    assert "body.bilingual = true" in body
+    assert "bilingual_languages" in body
+
 def test_media_console_own_routes_still_work(client):
     """接了审批台之后，素材库自己的状态接口不能被抢走。"""
     response = client.get("/api/state")

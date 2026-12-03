@@ -163,6 +163,45 @@ def test_6_post_schedule_publish(app, approved):
     assert "立即投递" in response.body["reason"]
 
 
+def test_6_publish_is_refused_when_asset_has_customer_document(app, approved, tmp_path):
+    from pulse.services.media.review import PublishAuditLedger, PublishReviewGate
+    from pulse.shared.models import MediaItem
+
+    ledger = PublishAuditLedger(tmp_path / "publish_review.sqlite3")
+    gate = PublishReviewGate(ledger)
+    app.review = gate
+    app.approvals.review = gate
+    app.content.store.attach_media(
+        approved,
+        [
+            MediaItem(
+                kind="image",
+                url="s3://pulse-media/order-label.jpg",
+                mime="image/jpeg",
+                width=1200,
+                height=900,
+                license_status="owned",
+            )
+        ],
+        media_meta=[{"file_name": "order-label.jpg", "review_flags": ["customer_doc"]}],
+    )
+    scheduled = app.handle(
+        "POST",
+        f"/api/v1/variants/{approved}/schedule",
+        body={"scheduled_at": "2026-09-23T10:00:00+05:30"},
+    )
+    schedule_id = scheduled.body["schedule"]["id"]
+
+    response = app.handle(
+        "POST", f"/api/v1/schedules/{schedule_id}/publish", body={"actor": "ops"}
+    )
+
+    assert response.status == 403
+    assert "涉密" in response.body["error"]["message"]
+    rows = ledger.history(variant_id=approved)
+    assert rows and rows[0]["decision"] == "block" and rows[0]["actor"] == "ops"
+
+
 def test_7_get_semi_auto_returns_copy_bundle(app, approved, exporter):
     scheduled = app.handle(
         "POST",

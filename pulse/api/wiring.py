@@ -14,12 +14,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import gettempdir
 from typing import Any, Mapping
 
 from pulse.api.app import ApiApp
 from pulse.api.approvals import ApprovalService
 from pulse.services.compliance import ComplianceService
 from pulse.services.content import AccountBinding, ContentService
+from pulse.services.media.review import PublishAuditLedger, PublishReviewGate
 from pulse.services.publish.semi_auto import SemiAutoBundleExporter
 from pulse.services.scheduler import (
     Dispatcher,
@@ -87,9 +90,14 @@ def build_service_app(
     bindings: Mapping[str, AccountBinding] | None = None,
     clock: Any | None = None,
     post_registry: Any | None = None,
+    review_ledger_path: str | Path | None = None,
 ) -> ApiApp:
     """生产接线：各域服务由调用方注入，这里只负责按契约把它们扣起来。"""
     compliance = compliance or ComplianceService()
+    # 发布前的素材审核闸门 + 审核台账：默认落 .pulse/ 下，和素材冷却台账同目录
+    review = PublishReviewGate(
+        PublishAuditLedger(Path(review_ledger_path or (Path(".pulse") / "publish_review.sqlite3")))
+    )
     dispatcher = Dispatcher(
         accounts=IdentityAccountRegistry(identity),
         schedules=InMemoryScheduleStore(),
@@ -100,12 +108,13 @@ def build_service_app(
     )
     app = ApiApp(
         content=content,
-        approvals=ApprovalService(content=content.store, compliance=compliance),
+        approvals=ApprovalService(content=content.store, compliance=compliance, review=review),
         dispatcher=dispatcher,
         identity=identity,
         compliance=compliance,
         exporter=exporter or SemiAutoBundleExporter(),
         bindings=dict(bindings or {}),
+        review=review,
         clock=clock or (lambda: datetime.now(timezone.utc)),
     )
     if post_registry is not None:  # pragma: no cover - 预留：外部登记表
@@ -148,4 +157,6 @@ def build_demo_app(*, account_id: str = DEMO_ACCOUNT_ID) -> ApiApp:
         identity=identity,
         bindings={"linkedin": binding},
         clock=clock,
+        # 演示接线不该往仓库里写台账，放系统临时目录
+        review_ledger_path=Path(gettempdir()) / "pulse-demo" / "publish_review.sqlite3",
     )

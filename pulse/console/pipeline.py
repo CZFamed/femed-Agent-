@@ -56,18 +56,37 @@ class PipelineConsole:
 
     def _compliance_summary(self, record: Any) -> dict[str, Any]:
         compliance = getattr(self.app, "compliance", None)
+        review_summary = self._media_review_summary(record)
         if compliance is None:
-            return {"available": False}
+            return {"available": False, "media_review": review_summary}
         outcome = compliance.outcome_for(record.id)
         view = VariantView.from_variant_record(record, platform=record.platform.value)
         triggers = compliance.must_review_individually(view, outcome)
+        # 素材画面提示也算"必须逐条看一眼"，否则运营看到警告却不知道要人确认
+        if review_summary and review_summary.get("must_review") not in (None, "pass"):
+            if "media_review" not in triggers:
+                triggers = (*triggers, "media_review")
         return {
             "available": True,
             "blocked": outcome.blocked,
             "blocking": [{"rule": item.rule, "message": item.message} for item in outcome.blocking],
             "warnings": [{"rule": item.rule, "message": item.message} for item in outcome.warnings],
             "must_review_individually": list(triggers),
+            "media_review": review_summary,
         }
+
+    def _media_review_summary(self, record: Any) -> dict[str, Any] | None:
+        """发布前素材审核（第 4 步）的只读预览：不写台账，翻页不该产生记录。"""
+        gate = getattr(self.app, "review", None)
+        store = getattr(getattr(self.app, "content", None), "store", None)
+        getter = getattr(store, "media_for_variant", None)
+        if gate is None or not callable(getter):
+            return None
+        records = tuple(getter(str(record.id)))
+        if not records:
+            return None
+        decision = gate.peek(str(record.id), records)
+        return decision.as_payload()
 
     def _schedules(self) -> list[dict[str, Any]]:
         dispatcher = getattr(self.app, "dispatcher", None)
@@ -193,6 +212,31 @@ __DEMO_BANNER__
     <div><label>平台 platforms</label><input id="f-platforms" value="linkedin" placeholder="逗号分隔，如 linkedin,youtube"></div>
     <div><label>期望行动 CTA（可空）</label><input id="f-cta" placeholder="例：Send us your drawing"></div>
   </div>
+  <div class="row">
+    <div><label>正文语言 language</label><select id="f-language">
+      <option value="en">英语（默认）</option>
+      <option value="zh">中文</option>
+    </select></div>
+    <div><span class="muted">VK 固定俄语（平台规则）；其他平台按这里选的语言生成草稿。</span></div>
+  </div>
+  <div class="row">
+    <div><label>双语帖 bilingual</label>
+      <label style="display:flex;align-items:center;gap:6px;font-weight:400">
+        <input type="checkbox" id="f-bilingual" style="width:auto;margin:0"/>
+        同一帖里两段（第一段在前，空一行接第二段）
+      </label>
+      <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
+        <select id="f-bilingual-a" style="max-width:130px">
+          <option value="en">英语</option><option value="zh">中文</option>
+        </select>
+        <span class="muted">+</span>
+        <select id="f-bilingual-b" style="max-width:130px">
+          <option value="zh">中文</option><option value="en">英语</option>
+        </select>
+      </div>
+    </div>
+    <div><span class="muted">两段语言不能相同；VK 固定俄语、不拼双语；标签只出现一次。</span></div>
+  </div>
   <div class="actions">
     <button class="primary" onclick="submitBrief()">生成草稿</button>
     <span class="muted" id="brief-hint">生成后到下面走审批；未 approved 的草稿不允许排期。</span>
@@ -275,9 +319,15 @@ async function submitBrief(){
   const audience = document.getElementById("f-audience").value.trim();
   const platforms = document.getElementById("f-platforms").value.split(",").map(x=>x.trim()).filter(Boolean);
   const cta = document.getElementById("f-cta").value.trim();
+  const language = document.getElementById("f-language").value;
+  const bilingual = document.getElementById("f-bilingual").checked;
   if(!topic || !audience || !platforms.length){ alert("主题、目标读者、平台都要填"); return; }
   const body = {topic, target_audience:audience, platforms};
   if(cta) body.cta = cta;
+  if(language && language !== "en") body.language = language;
+  if(bilingual){ body.bilingual = true; body.bilingual_languages = [
+    document.getElementById("f-bilingual-a").value,
+    document.getElementById("f-bilingual-b").value ]; }
   document.getElementById("brief-hint").textContent = "生成中…";
   try{
     const r = await api("POST","/api/v1/briefs",body);

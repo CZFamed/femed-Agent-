@@ -80,6 +80,8 @@ class ApprovalService:
 
     content: Any
     compliance: Any | None = None
+    #: 发布前的素材复核闸门（`PublishReviewGate`）；涉密画面在这里拦下并落审核台账
+    review: Any | None = None
     _records: list[ApprovalRecord] = field(default_factory=list, init=False, repr=False)
     _next_id: int = field(default=1, init=False, repr=False)
 
@@ -126,7 +128,7 @@ class ApprovalService:
 
         variant = self._reviewable(variant_id)
         if act == APPROVE:
-            self._assert_approvable(variant_id, is_admin=is_admin)
+            self._assert_approvable(variant_id, is_admin=is_admin, actor=name)
 
         assert variant is not None
         status = ACTION_TO_STATUS[act]
@@ -157,6 +159,7 @@ class ApprovalService:
                     is_admin=is_admin,
                     brand_guide_changed=brand_guide_changed,
                     batch=True,
+                    actor=str(actor).strip() or "system",
                 )
             except Exception as exc:  # noqa: BLE001 - 逐条降级，不中断整批
                 refused.append((variant_id, getattr(exc, "message", str(exc))))
@@ -215,15 +218,48 @@ class ApprovalService:
         is_admin: bool,
         brand_guide_changed: bool = False,
         batch: bool = False,
+        actor: str = "",
     ) -> None:
-        """通过前的两道闸。
+        """通过前的三道闸。
 
+        0. **素材画面审核**（第 4 步）：涉密客户文件/未授权素材在这里拦下，
+           并把判定写进审核台账（谁在什么时候、因为什么放行或拦下）；
         1. 合规硬拦截：`block` 未豁免就不许通过（管理员豁免例外，且豁免本身留痕）；
         2. **整批通过**时额外检查"必须逐条复核"的三个条件（首次接入账号 / 命中合规告警 /
            更换 Brand Guide）——命中任意一条，这一条就不许进整批，必须单条走。
            单条审批（`decide`）本身就是逐条复核，所以不触发这条拦截。
         """
+        if self.review is not None:
+            decision = self.review.check(
+                variant_id,
+                self._media_records(variant_id),
+                actor=actor,
+                # 管理员可以豁免"防护缺失"这类现场判断项，豁免本身进台账；
+                # 涉密客户文件不可豁免，闸门的 overridable 会拒掉。
+                allow_override=is_admin,
+                override_note=f"审批通过时由 {actor or '管理员'} 豁免" if is_admin else "",
+            )
+            if not decision.allowed:
+                raise forbidden(
+                    f"变体 {variant_id} 的素材审核未通过：{decision.summary()}",
+                    variant_id=variant_id,
+                    decision=decision.decision,
+                    findings=[item.as_payload() for item in decision.findings],
+                )
         if self.compliance is not None:
+            # 生产链路以前从不调用 check()，导致 A4 规则形同虚设；
+            # 审批是最该跑一遍的地方：这里用真实的 media_assets 记录重建视图。
+            from pulse.services.compliance import VariantView
+
+            variant = self._variant(variant_id)
+            view = VariantView.from_variant_record(
+                variant,
+                platform=variant.platform.value,
+                media=self._media_views(variant_id) or None,
+            )
+            # append=True：保留之前人工 check 的结论，只把这次的素材/正文结论并进去，
+            # 不覆盖已有拦截（否则"先 check 出 block，再审批"会被重新判定洗白）。
+            self.compliance.check(view, append=True)
             outcome = self.compliance.outcome_for(variant_id)
             if outcome.blocked and not is_admin:
                 raise forbidden(
@@ -243,6 +279,34 @@ class ApprovalService:
                     variant_id=variant_id,
                     triggers=list(triggers),
                 )
+
+    def _media_records(self, variant_id: str) -> tuple[Any, ...]:
+        # 夹具里注入的是内容服务，生产接线里可能直接给 store，两种都认
+        store = getattr(self.content, "store", None) or self.content
+        getter = getattr(store, "media_for_variant", None)
+        if not callable(getter):
+            return ()
+        return tuple(getter(str(variant_id)))
+
+    def _media_views(self, variant_id: str) -> tuple[Any, ...]:
+        """把 media_assets 记录转成合规视图（带复核标记）。"""
+        from pulse.services.compliance import MediaView
+
+        views = []
+        for record in self._media_records(variant_id):
+            meta = getattr(record, "meta", None) or {}
+            flags = meta.get("review_flags") if isinstance(meta, dict) else ()
+            views.append(
+                MediaView(
+                    license_status=str(getattr(record, "license_status", "") or ""),
+                    kind=str(getattr(record, "kind", "image") or "image"),
+                    url=str(getattr(record, "oss_key", "") or ""),
+                    source=str(getattr(record, "source", "") or ""),
+                    file_name=str(meta.get("file_name") or "") if isinstance(meta, dict) else "",
+                    review_flags=tuple(str(flag) for flag in (flags or ()) if flag),
+                )
+            )
+        return tuple(views)
 
     def _record(
         self,

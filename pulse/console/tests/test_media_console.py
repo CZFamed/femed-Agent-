@@ -23,6 +23,7 @@ from pulse.console.media_console import (
 )
 from pulse.services.media.config import RecallConfig
 from pulse.services.media.describe import Description
+from pulse.services.media.ingest import LicenseDeclarationError
 
 
 class StubDescriber:
@@ -39,6 +40,7 @@ class StubDescriber:
         process: str = "",
         sub_process: str = "",
         category_source: str = "",
+        review_flags: tuple[str, ...] = (),
     ) -> None:
         self.summary = summary
         self.details = details
@@ -48,6 +50,7 @@ class StubDescriber:
         self.process = process
         self.sub_process = sub_process
         self.category_source = category_source
+        self.review_flags = review_flags
         self.calls: list[dict] = []
 
     def __call__(self, data: bytes, *, file_name: str, process: str, sub_process: str) -> Description:
@@ -63,6 +66,7 @@ class StubDescriber:
             process=self.process,
             sub_process=self.sub_process,
             category_source=self.category_source,
+            review_flags=self.review_flags,
         )
 
 
@@ -818,11 +822,150 @@ def test_caption_rejects_unknown_platform(tmp_path) -> None:
 
 
 def test_page_ships_preview_and_caption_ui(tmp_path) -> None:
-    assert "/api/asset-image?asset_id=" in PAGE_HTML
+    assert "/api/asset-thumb?asset_id=" in PAGE_HTML
+    assert "/api/asset-video?asset_id=" in PAGE_HTML
     assert "class='thumb'" in PAGE_HTML
     assert "id='caption-btn'" in PAGE_HTML
     assert "id='caption-checks'" in PAGE_HTML
     assert "/api/caption" in PAGE_HTML
+
+
+def _capturing_caption_client(text: str, hashtags: list[str], captured: list[dict]):
+    payload = {"text": text, "hashtags": hashtags}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": json.dumps(payload, ensure_ascii=False),
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_state_exposes_caption_languages(tmp_path) -> None:
+    app = make_app(tmp_path)
+    langs = {item["key"]: item["label"] for item in app.state()["caption_languages"]}
+    assert langs == {"en": "英语", "zh": "中文", "ru": "俄语"}
+
+
+def test_caption_passes_chosen_language_to_the_model(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PULSE_VISION_API_KEY", "test-key")
+    text = "我们在同一厂区完成铸造与粗加工，覆盖机床整机厂的外协需求。" * 12
+    captured: list[dict] = []
+    app = _caption_app(
+        tmp_path,
+        client=_capturing_caption_client(text, ["#铸造", "#机床"], captured),
+    )
+    _write_description(
+        app.rag_root, "加工件", "机床件", "IMG_BED.jpg",
+        ("机床床身", "导轨面", "机加工"), "大型机床床身加工",
+    )
+    result = app.caption(platform="linkedin", language="zh")
+    assert result["language"] == "zh"
+    assert result["text"] == text
+    sent = json.dumps(captured[0], ensure_ascii=False)
+    assert "简体中文" in sent, "选了中文就要在提示词里明确要求中文正文"
+
+
+def test_page_ships_caption_language_selector() -> None:
+    assert "id='caption-lang'" in PAGE_HTML
+    assert "function applyCaptionLanguages" in PAGE_HTML
+    assert "language:document.getElementById('caption-lang').value" in PAGE_HTML
+    assert "跟随平台默认" in PAGE_HTML
+
+
+# ---------- 双语短文 ----------
+
+
+def _bilingual_caption_client(primary: str, alt: str, hashtags: list[str], captured: list[dict]):
+    payload = {"text": primary, "text_alt": alt, "hashtags": hashtags}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": json.dumps(payload, ensure_ascii=False),
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_caption_bilingual_puts_two_languages_in_one_post(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PULSE_VISION_API_KEY", "test-key")
+    english = "Most machine tool builders do not own a foundry. " * 10
+    chinese = "大多数机床整机厂并没有自己的铸造厂。" * 12
+    captured: list[dict] = []
+    app = _caption_app(
+        tmp_path,
+        client=_bilingual_caption_client(english, chinese, ["#casting"], captured),
+    )
+    _write_description(
+        app.rag_root, "加工件", "机床件", "IMG_BED.jpg",
+        ("机床床身", "导轨面", "机加工"), "大型机床床身加工",
+    )
+    result = app.caption(platform="linkedin", bilingual=True)
+    assert result["bilingual"] is True
+    assert result["text"] == f"{english.strip()}\n\n{chinese.strip()}"
+    assert result["alt_language"] == "zh"
+    assert result["text_zh"] == chinese.strip()
+    sent = json.dumps(captured[0], ensure_ascii=False)
+    assert "双语" in sent and "text_alt" in sent
+
+
+def test_caption_bilingual_accepts_a_custom_pair(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PULSE_VISION_API_KEY", "test-key")
+    chinese = "大多数机床整机厂并没有自己的铸造厂。" * 12
+    english = "Most machine tool builders do not own a foundry. " * 10
+    app = _caption_app(
+        tmp_path,
+        client=_bilingual_caption_client(chinese, english, ["#铸造"], []),
+    )
+    asset_id = _upload_one(app)
+    result = app.caption(platform="vk", asset_ids=[asset_id], bilingual=True, pair=("zh", "en"))
+    assert result["language"] == "zh"
+    assert result["alt_language"] == "en"
+    assert result["text"].startswith(chinese.strip())
+
+
+def test_caption_bilingual_rejects_identical_pair(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PULSE_VISION_API_KEY", "test-key")
+    app = _caption_app(tmp_path, client=_caption_client("x", ["#a"]))
+    asset_id = _upload_one(app)
+    with pytest.raises(ValueError, match="不能相同"):
+        app.caption(platform="linkedin", asset_ids=[asset_id], bilingual=True, pair=("en", "en"))
+
+
+def test_page_ships_bilingual_caption_toggle() -> None:
+    assert "id='caption-bilingual'" in PAGE_HTML
+    assert "id='caption-pair-a'" in PAGE_HTML
+    assert "id='caption-pair-b'" in PAGE_HTML
+    assert "双语帖" in PAGE_HTML
+    assert "bilingual:document.getElementById('caption-bilingual').checked" in PAGE_HTML
 
 
 # ---------- 导出 ----------
@@ -994,6 +1137,259 @@ def test_page_ships_export_ui(tmp_path) -> None:
     assert "id='export-btn'" in PAGE_HTML
     assert "/api/export" in PAGE_HTML
     assert "renderExportButton" in PAGE_HTML
+
+
+# ---------- 按平台召回：每一张候选都要能单独勾选，只导出勾选的 ----------
+
+
+def test_page_ships_per_asset_pick_ui() -> None:
+    """每张候选卡片都要有勾选框，召回区还要有全选/全不选。"""
+    assert "class='pick-box'" in PAGE_HTML
+    assert "data-asset-id=" in PAGE_HTML
+    assert "id='pick-all'" in PAGE_HTML
+    assert "id='pick-none'" in PAGE_HTML
+    assert "选用这张" in PAGE_HTML
+    assert "导出选中的素材" in PAGE_HTML
+
+
+def test_page_exports_only_picked_assets() -> None:
+    """导出请求体必须来自勾选集，不能把整批召回结果原样发出去。"""
+    assert "selectedSlots()" in PAGE_HTML
+    assert "slots:chosen" in PAGE_HTML
+    assert "slots:exportSlots" not in PAGE_HTML
+
+
+def test_page_caption_uses_picked_assets() -> None:
+    """短文也只按勾选素材生成，否则会把没打算用的图写进文案。"""
+    assert "asset_ids:picked.map" in PAGE_HTML
+    assert "asset_ids:lastRecall.picks.map" not in PAGE_HTML
+
+
+def test_page_pick_changes_use_event_delegation() -> None:
+    """卡片是 innerHTML 动态渲染的，勾选事件必须挂在容器上。"""
+    assert "recall-result').addEventListener('change'" in PAGE_HTML
+    assert "pick-box" in PAGE_HTML
+
+
+def test_new_recall_clears_previous_caption() -> None:
+    """重新召回后不能沿用上一次的短文（素材集合已经变了）。"""
+    assert "lastCaption=null;" in PAGE_HTML
+
+
+# ---------- 素材清单：缩略图点开即可预览（图片看原图、视频直接播放） ----------
+
+
+def test_page_ships_asset_list_preview_ui() -> None:
+    """素材清单的每张卡片都要有可点击缩略图，并有一个全屏预览遮罩。"""
+    assert "id='preview'" in PAGE_HTML
+    assert "id='preview-body'" in PAGE_HTML
+    assert "id='preview-close'" in PAGE_HTML
+    assert "class='thumb-btn'" in PAGE_HTML
+    assert "function previewThumb" in PAGE_HTML
+    assert "function openPreview" in PAGE_HTML
+    assert "function closePreview" in PAGE_HTML
+
+
+def test_page_asset_list_renders_thumbnail_in_every_card() -> None:
+    """清单卡片（assetCard）必须真的把缩略图拼进 HTML，而不只是定义了函数。"""
+    assert "+previewThumb(a)+" in PAGE_HTML
+    assert "bindThumbPreview('assets')" in PAGE_HTML
+
+
+def test_page_asset_preview_reuses_asset_image_endpoint() -> None:
+    """图片走缩略图接口；视频走带 Range 的 /api/asset-video（HEVC 由服务端转码）。"""
+    assert "/api/asset-thumb?asset_id=" in PAGE_HTML
+    assert "/api/asset-video?asset_id=" in PAGE_HTML
+    assert "encodeURIComponent(a.asset_id)" in PAGE_HTML
+    assert "encodeURIComponent(id)" in PAGE_HTML
+
+
+def test_page_asset_preview_plays_video_and_closes_on_escape() -> None:
+    """视频缩略图要能直接播；遮罩可点右上角、点空白处或按 Esc 关闭。"""
+    assert "previewKind" in PAGE_HTML
+    assert "mp4|webm|mov|avi|mkv|m4v" in PAGE_HTML
+    assert "controls autoplay playsinline" in PAGE_HTML
+    assert "preload='auto'" in PAGE_HTML
+    assert "e.key==='Escape'" in PAGE_HTML
+    assert "if(e.target===this){closePreview();}" in PAGE_HTML
+
+
+# ---------- 导出区（召回结果里的候选图）也要能预览 ----------
+
+
+def test_page_recall_candidates_are_previewable() -> None:
+    """召回结果里的候选图点缩略图要看得到原图，否则选图只能靠猜。"""
+    assert "点击看原图" in PAGE_HTML
+    assert "点击预览视频" in PAGE_HTML
+    assert "bindThumbPreview('recall-result')" in PAGE_HTML
+    assert "var kind=p.is_video?'video':'image'" in PAGE_HTML
+
+
+def test_page_recall_preview_keeps_pick_flow() -> None:
+    """预览和勾选互不干扰：缩略图包在可点区域里，勾选框仍然独立存在。"""
+    assert "class='pick-box'" in PAGE_HTML
+    assert "class='thumb-btn'" in PAGE_HTML
+    assert "photoHtml(p,s.order)" in PAGE_HTML
+
+
+# ---------- 素材清单的增删改查（新增走上传） ----------
+
+
+def _upload_one(app, name: str = "IMG_EDIT.png") -> str:
+    asset = app.upload(
+        file_name=name,
+        data=_png_bytes(),
+        process="加工件",
+        sub_process="机床件",
+    )
+    return asset["asset_id"]
+
+
+def test_asset_detail_returns_editable_fields(tmp_path) -> None:
+    """编辑面板要先读到当前摘要/细节/关键词，不能空着让用户重打一遍。"""
+    app = make_app(tmp_path)
+    asset_id = _upload_one(app)
+    detail = app.asset_detail(asset_id=asset_id)
+    assert detail["ok"] is True
+    assert detail["asset"]["asset_id"] == asset_id
+    assert detail["details"], "细节说明不该为空（入库时写了占位说明）"
+
+
+def test_update_asset_edits_text_and_keeps_id(tmp_path) -> None:
+    """改摘要/细节/关键词：描述文件要真的变，asset_id 不能变。"""
+    app = make_app(tmp_path)
+    asset_id = _upload_one(app)
+    result = app.update_asset(
+        asset_id=asset_id,
+        summary="大型机床床身导轨面精加工",
+        details="画面是龙门铣正在加工床身，导轨面已见光。",
+        keywords="机床床身, 导轨面, 龙门铣",
+    )
+    assert result["ok"] is True
+    assert result["asset"]["asset_id"] == asset_id, "只改文字不该换 ID"
+    assert result["asset"]["summary"] == "大型机床床身导轨面精加工"
+    assert result["asset"]["keywords"] == ["机床床身", "导轨面", "龙门铣"]
+
+    detail = app.asset_detail(asset_id=asset_id)
+    assert "龙门铣" in detail["details"]
+    text = Path(detail["description_path"]).read_text(encoding="utf-8")
+    assert "keywords: [\"机床床身\", \"导轨面\", \"龙门铣\"]" in text
+
+    listed = {item["asset_id"]: item for item in app.state()["assets"]}
+    assert listed[asset_id]["summary"] == "大型机床床身导轨面精加工"
+
+
+def test_update_asset_can_move_to_another_category(tmp_path) -> None:
+    """归错类时能换品类：图片和描述一起搬，登记表与冷却记录跟着换 ID。"""
+    app = make_app(tmp_path)
+    asset_id = _upload_one(app)
+    old = app.asset_by_id(asset_id)
+    assert old is not None
+    app.mark_used(asset_id=asset_id)
+
+    result = app.update_asset(asset_id=asset_id, process="铸件", sub_process="阀体")
+    new_id = result["asset"]["asset_id"]
+    assert new_id != asset_id, "换了目录，描述相对路径变了，ID 必须跟着变"
+    assert result["asset"]["category"] == "铸件/阀体"
+    new = app.asset_by_id(new_id)
+    assert new is not None
+    assert old.source_path and Path(old.source_path).is_file() is False, "旧位置的图要搬走"
+    assert Path(new.source_path).is_file()
+    assert Path(new.description_path).is_file()
+
+    new = app.asset_by_id(new_id)
+    assert new is not None
+    assert new.category == "铸件/阀体"
+    assert app.registry.get(new_id) is not None
+    assert app.registry.get(asset_id) is None
+    assert app.ledger.last_used_at(new_id, brand=app.config.brand) is not None, "冷却记录要跟着走"
+
+
+def test_delete_asset_moves_files_into_trash(tmp_path) -> None:
+    """删除不是物理销毁：图片与描述都进 Pulse回收站，登记和冷却一并清掉。"""
+    app = make_app(tmp_path)
+    asset_id = _upload_one(app)
+    asset = app.asset_by_id(asset_id)
+    assert asset is not None
+    media_before = Path(asset.source_path)
+    app.mark_used(asset_id=asset_id)
+
+    result = app.delete_asset(asset_id=asset_id)
+    assert result["ok"] is True
+    trash = Path(result["trash_dir"])
+    assert trash.is_dir()
+    assert (trash / media_before.name).is_file(), "实拍图要在回收站里"
+    assert (trash / f"description_{Path(asset.description_path).name}").is_file()
+    assert (trash / "meta.json").is_file()
+
+    assert app.asset_by_id(asset_id) is None
+    assert app.registry.get(asset_id) is None
+    assert app.ledger.last_used_at(asset_id, brand=app.config.brand) is None
+    assert not Path(asset.description_path).exists()
+
+
+def test_delete_unknown_asset_is_rejected(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with pytest.raises(ValueError):
+        app.delete_asset(asset_id="img_not_there")
+
+
+def test_page_ships_asset_crud_ui(tmp_path) -> None:
+    """清单区要有搜索/状态过滤、编辑面板与删除按钮。"""
+    assert "id='asset-filter'" in PAGE_HTML
+    assert "id='asset-status'" in PAGE_HTML
+    assert "id='editor'" in PAGE_HTML
+    assert "id='editor-save'" in PAGE_HTML
+    assert "function openEditor" in PAGE_HTML
+    assert "function removeAsset" in PAGE_HTML
+    assert "/api/asset-update" in PAGE_HTML
+    assert "/api/asset-delete" in PAGE_HTML
+    assert "function renderAssets" in PAGE_HTML
+
+
+def test_page_asset_update_uses_keywords_field(tmp_path) -> None:
+    """编辑面板提交的关键词是逗号分隔字符串，后端要能拆开（这里守前端字段名）。"""
+    assert "id='editor-keywords'" in PAGE_HTML
+    assert "keywords:document.getElementById('editor-keywords').value" in PAGE_HTML
+    assert "id='editor-details'" in PAGE_HTML
+
+
+def test_export_leaves_unpicked_asset_out_of_cooldown(tmp_path) -> None:
+    """只勾选一部分导出时，没勾选的图不进冷却，下次还能被召回。"""
+    app = _export_app(tmp_path)
+    _write_description(
+        app.rag_root, "加工件", "机床件", "IMG_BED2.png",
+        ("机床床身", "立柱", "机加工"), "另一件机床床身毛坯",
+    )
+    (app.media_root / "加工件" / "机床件" / "IMG_BED2.png").write_bytes(_png_bytes())
+
+    recalled = app.recall(platform="linkedin", top_k=1)
+    slots = [
+        {"order": slot["order"], "asset_id": pick["asset_id"]}
+        for slot in recalled["slots"]
+        for pick in slot["picks"]
+    ]
+    ids = [item["asset_id"] for item in slots]
+    assert len(set(ids)) >= 2, "库里两张图应分别占位，才能验证只勾选一部分"
+
+    keep = ids[0]
+    result = app.export(platform="linkedin", slots=[item for item in slots if item["asset_id"] == keep])
+    assert result["ok"] is True
+    assert set(result["used"]) == {keep}
+
+    cooling = {asset["asset_id"]: asset["cooldown_days_left"] for asset in app.state()["assets"]}
+    unselected = set(ids) - {keep}
+    for asset_id in unselected:
+        assert cooling[asset_id] == 0, "没勾选的素材不该进入 15 天冷却"
+
+    again = {
+        pick["asset_id"]
+        for slot in app.recall(platform="linkedin", top_k=1)["slots"]
+        for pick in slot["picks"]
+    }
+    assert keep not in again, "导出过的素材必须进冷却，不能再被召回"
+    assert unselected & again, "没勾选的素材应该还能被召回"
+
 
 
 # ---------- 可读性：禁用态按钮的文字不能被"洗掉" ----------
@@ -1578,3 +1974,522 @@ def test_http_routes(live_server) -> None:
     bad = conn.getresponse()
     assert bad.status == 400
     conn.close()
+
+
+def test_platform_rules_roundtrip_and_reset(tmp_path) -> None:
+    app = make_app(tmp_path)
+    base = app.platform_rules("linkedin")
+    assert base["ok"] is True
+    assert base["effective"]["enabled"] is True
+    assert base["effective"]["top_k"] is None
+    assert base["slots"], "平台位次不能为空"
+
+    saved = app.save_platform_rules(
+        "linkedin",
+        {
+            "enabled": True,
+            "status": "本月主推",
+            "top_k": 2,
+            "cooldown_days": 3,
+            "freshness_boost": 1.5,
+            "exclude_categories": ["人员"],
+            "extra_terms": ["床身", "导轨"],
+        },
+    )
+    assert saved["ok"] is True
+    assert saved["effective"]["top_k"] == 2
+    assert saved["effective"]["cooldown_days"] == 3
+    assert saved["effective"]["status"] == "本月主推"
+    assert app.rules.path.is_file(), "规则应当落盘到素材库同级目录"
+
+    again = app.platform_rules("linkedin")
+    assert again["override"]["exclude_categories"] == ["人员"]
+    assert again["effective"]["extra_terms"] == ["床身", "导轨"]
+
+    reset = app.reset_platform_rules("linkedin")
+    assert reset["reset"] is True
+    restored = app.platform_rules("linkedin")
+    assert restored["override"] == {}
+    assert restored["effective"]["top_k"] is None
+    assert not app.rules.path.exists(), "恢复默认后不该留下空规则文件"
+
+
+def test_platform_rules_only_store_the_diff(tmp_path) -> None:
+    app = make_app(tmp_path)
+    app.save_platform_rules("linkedin", {"top_k": 1, "enabled": True})
+    raw = app.rules.get("linkedin")
+    assert raw == {}, "与默认值相同的项不该写进规则文件"
+
+
+def test_recall_applies_platform_exclusions(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    assert app.recall(platform="linkedin", top_k=1)["count"] >= 1
+
+    app.save_platform_rules("linkedin", {"exclude_categories": ["加工件"]})
+    result = app.recall(platform="linkedin", top_k=1)
+    assert result["count"] == 0
+    assert result.get("paused") is not True
+    assert result["shortfall"] > 0
+
+
+def test_recall_honors_platform_cooldown_days(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    first = app.recall(platform="linkedin", top_k=1)
+    asset_id = first["picks"][0]["asset_id"]
+    app.mark_used(asset_id=asset_id)
+    assert app.recall(platform="linkedin", top_k=1)["count"] == 0, "默认 15 天冷却应挡住"
+
+    app.save_platform_rules("linkedin", {"cooldown_days": 0})
+    again = app.recall(platform="linkedin", top_k=1)
+    assert again["count"] >= 1, "把冷却调成 0 之后应能立刻再召回"
+
+
+def test_recall_paused_platform_returns_message(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    app.save_platform_rules("linkedin", {"enabled": False, "status": "暂停"})
+    result = app.recall(platform="linkedin", top_k=1)
+    assert result["paused"] is True
+    assert result["count"] == 0
+    assert result["picks"] == []
+    assert result["slots"] == []
+    assert "暂停" in result["message"]
+
+
+def test_recall_uses_slot_level_overrides(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    profile = app.platform_rules("linkedin")
+    order = profile["slots"][0]["effective"]["order"]
+    app.save_platform_rules(
+        "linkedin",
+        {"slots": {str(order): {"role": "换个位次试试", "processes": ["人员"]}}},
+    )
+    result = app.recall(platform="linkedin", top_k=1)
+    slot = next(item for item in result["slots"] if item["order"] == order)
+    assert slot["picks"] == []
+    assert slot["role"] == "换个位次试试"
+
+
+def test_page_rule_panel_scrolls_inside_window() -> None:
+    html = PAGE_HTML
+    assert ".rules-box{width:min(900px,96vw);max-height:92vh;overflow:auto}" in html
+    assert ".editor-box{width:min(680px,96vw);max-height:92vh;overflow:auto}" in html
+
+
+def test_slot_count_can_be_increased(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    default = app.platform_rules("linkedin")
+    assert default["count"] == default["default_count"], "默认格数应等于报告里的位次数"
+
+    app.save_platform_rules(
+        "linkedin",
+        {"slot_count": 6, "slots": {"5": {"role": "补充交期"}, "6": {"role": "补充包装"}}},
+    )
+    rules = app.platform_rules("linkedin")
+    assert rules["count"] == 6
+    assert [slot["effective"]["order"] for slot in rules["slots"]] == [1, 2, 3, 4, 5, 6]
+    assert rules["slots"][4]["effective"]["role"] == "补充交期"
+    assert rules["slots"][5]["effective"]["role"] == "补充包装"
+
+    result = app.recall(platform="linkedin", top_k=1)
+    assert len(result["slots"]) == 6, "召回结果应跟着变成 6 格"
+    assert result["requested"] == 6, "每格 1 条 × 6 格"
+    app.reset_platform_rules("linkedin")
+    assert app.platform_rules("linkedin")["count"] == default["default_count"]
+
+
+def test_slot_count_can_be_reduced(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    app.save_platform_rules("linkedin", {"slot_count": 2})
+    rules = app.platform_rules("linkedin")
+    assert rules["count"] == 2
+    assert [slot["effective"]["order"] for slot in rules["slots"]] == [1, 2]
+    result = app.recall(platform="linkedin", top_k=1)
+    assert len(result["slots"]) == 2
+    assert result["requested"] == 2
+
+    app.reset_platform_rules("linkedin")
+    restored = app.platform_rules("linkedin")
+    assert restored["count"] == restored["default_count"], "恢复默认应把格数退回报告里的位次数"
+
+
+def test_slot_count_is_clamped_between_limits(tmp_path) -> None:
+    app = _export_app(tmp_path)
+    app.save_platform_rules("linkedin", {"slot_count": 99})
+    assert app.platform_rules("linkedin")["count"] == 12
+    app.save_platform_rules("linkedin", {"slot_count": 0})
+    assert app.platform_rules("linkedin")["count"] == 1
+
+
+def test_page_rules_panel_can_add_and_remove_slots() -> None:
+    html = PAGE_HTML
+    for marker in (
+        "id='rules-add-slot'",
+        "＋ 增加一格",
+        "rs-del",
+        "删除这一格",
+        "function addRulesSlot",
+        "function renumberRulesSlots",
+        "data.slot_count=rows.length",
+        "id='rules-count'",
+    ):
+        assert marker in html, marker
+
+
+def test_state_exposes_recall_rule_summary(tmp_path) -> None:
+    app = make_app(tmp_path)
+    state = app.state()
+    assert "linkedin" in state["recall_rules"]
+    item = state["recall_rules"]["linkedin"]
+    assert item["customized"] is False
+    assert item["enabled"] is True
+
+
+def test_page_ships_recall_rules_ui() -> None:
+    html = PAGE_HTML
+    for marker in (
+        "id='rules-btn'",
+        "id='rules'",
+        "id='rules-enabled'",
+        "id='rules-slots'",
+        "function fillRulesForm",
+        "function collectRules",
+        "function saveRules",
+        "function resetRules",
+        "function rulesSlotHtml",
+        "/api/recall-rules",
+        "/api/recall-rules-reset",
+    ):
+        assert marker in html, marker
+
+
+def test_page_rules_panel_supports_drag_reorder() -> None:
+    html = PAGE_HTML
+    for marker in (
+        "class='rs-handle'",
+        "draggable='true'",
+        "function slotRowUnder",
+        "addEventListener('dragstart'",
+        "addEventListener('dragover'",
+        "addEventListener('dragend'",
+        "e.dataTransfer.effectAllowed='move'",
+        "box.parentNode.insertBefore(dragSlot,after?box.nextSibling:box);",
+        "renumberRulesSlots();updateRulesCount();",
+    ):
+        assert marker in html, marker
+
+
+def test_http_ping_reports_alive(tmp_path) -> None:
+    app = make_app(tmp_path)
+    server, host, port, thread = _serve(app)
+    try:
+        resp = httpx.get(f"http://{host}:{port}/api/ping", timeout=5)
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+    finally:
+        server.shutdown()
+
+
+def test_asset_catalog_is_cached_between_calls(tmp_path) -> None:
+    app = make_app(tmp_path)
+    _upload_one(app, "IMG_CACHE.png")
+    first = app.assets()
+    assert app._assets_cache is not None  # 第二次起不再重扫磁盘
+    assert [a.asset_id for a in app.assets()] == [a.asset_id for a in first]
+    app.refresh_catalog()
+    assert app._assets_cache is None
+
+
+def test_state_picks_up_new_descriptions_without_restart(tmp_path) -> None:
+    app = make_app(tmp_path)
+    assert app.state()["assets"] == []
+    _write_description(app.rag_root, "人员", "培训", "IMG_NEW.png", ("会议",), "新图")
+    ids = [item["asset_id"] for item in app.state()["assets"]]
+    assert len(ids) == 1
+
+
+def test_thumbnail_endpoint_serves_small_cached_jpeg(tmp_path) -> None:
+    from pulse.services.media.thumbs import cache_root_for
+
+    app = make_app(tmp_path)
+    asset_id = _upload_one(app, "IMG_THUMB.png")
+    server, host, port, thread = _serve(app)
+    try:
+        resp = httpx.get(
+            f"http://{host}:{port}/api/asset-thumb?asset_id={asset_id}&w=480", timeout=60
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("image/")
+        assert resp.headers["cache-control"].startswith("private")
+        if resp.headers["content-type"] == "image/jpeg":  # 有 ffmpeg 才会生成缩略图
+            assert any(cache_root_for(app.media_root).glob("*.jpg"))
+    finally:
+        server.shutdown()
+
+
+def test_thumbnail_endpoint_rejects_unknown_asset(tmp_path) -> None:
+    app = make_app(tmp_path)
+    server, host, port, thread = _serve(app)
+    try:
+        resp = httpx.get(f"http://{host}:{port}/api/asset-thumb?asset_id=nope", timeout=10)
+        assert resp.status_code == 404
+    finally:
+        server.shutdown()
+
+
+def test_page_video_preview_uses_browser_playable_endpoints() -> None:
+    """手机视频多是 HEVC：页面不能直接把原文件塞给 <video>，要走转码/首帧接口。"""
+    for marker in (
+        "/api/asset-video?asset_id=",
+        "/api/asset-poster?asset_id=",
+        "function videoCover",
+        "class='play-badge'",
+        "thumb-wrap",
+    ):
+        assert marker in PAGE_HTML, marker
+
+
+def test_video_endpoints_reject_unknown_asset(tmp_path) -> None:
+    app = make_app(tmp_path)
+    server, host, port, thread = _serve(app)
+    try:
+        for path in ("/api/asset-video", "/api/asset-poster"):
+            resp = httpx.get(f"http://{host}:{port}{path}?asset_id=nope", timeout=10)
+            assert resp.status_code == 404, path
+    finally:
+        server.shutdown()
+
+
+def test_playback_skips_transcode_for_h264(tmp_path, monkeypatch) -> None:
+    from pulse.services.media import playback
+
+    source = tmp_path / "a.mp4"
+    source.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    monkeypatch.setattr(playback, "codec_of", lambda path: "h264")
+    assert playback.is_browser_playable(source) is True
+    assert playback.ensure_playable(source, cache_root=tmp_path / "cache") == source
+
+
+def test_playback_refuses_unreadable_codec(tmp_path, monkeypatch) -> None:
+    from pulse.services.media import playback
+
+    source = tmp_path / "b.mp4"
+    source.write_bytes(b"junk")
+    monkeypatch.setattr(playback, "codec_of", lambda path: None)
+    assert playback.is_browser_playable(source) is False
+    assert playback.ensure_playable(source, cache_root=tmp_path / "cache") is None
+
+
+def test_render_thumb_skips_formats_it_cannot_decode(tmp_path) -> None:
+    from pulse.services.media.thumbs import render_thumb
+
+    psd = tmp_path / "x.psd"
+    psd.write_bytes(b"8BPS")
+    assert render_thumb(psd, 480, cache_root=tmp_path / "cache") is None
+
+
+def test_page_cards_use_thumbnail_endpoint() -> None:
+    html = PAGE_HTML
+    for marker in (
+        "/api/asset-thumb",
+        "w=480",
+        "w=1600",
+        "decoding='async'",
+        "cache:'no-store'",
+    ):
+        assert marker in html, marker
+
+
+def test_page_and_ping_are_not_cached(tmp_path) -> None:
+    app = make_app(tmp_path)
+    server, host, port, thread = _serve(app)
+    try:
+        home = httpx.get(f"http://{host}:{port}/", timeout=5)
+        assert home.headers["cache-control"] == "no-store"
+        ping = httpx.get(f"http://{host}:{port}/api/ping", timeout=5)
+        assert ping.headers["cache-control"] == "no-store"
+    finally:
+        server.shutdown()
+
+
+def test_handler_swallows_client_disconnect() -> None:
+    from pulse.console.media_console import _Handler, _is_client_disconnect
+
+    assert _is_client_disconnect(ConnectionAbortedError(10053, "aborted"))
+    assert not _is_client_disconnect(ValueError("boom"))
+
+    class Boom:
+        def write(self, data):
+            raise ConnectionAbortedError(10053, "aborted")
+
+    class Stub:
+        wfile = Boom()
+
+        def send_response(self, status):
+            pass
+
+        def send_header(self, name, value):
+            pass
+
+        def end_headers(self):
+            pass
+
+    _Handler._send_bytes(Stub(), b"{}", "application/json")  # 不抛异常
+
+    class Bad:
+        def write(self, data):
+            raise OSError(5, "disk")
+
+    class Stub2(Stub):
+        wfile = Bad()
+
+    with pytest.raises(OSError):
+        _Handler._send_bytes(Stub2(), b"{}", "application/json")
+
+
+def test_page_closes_when_backend_goes_away() -> None:
+    html = PAGE_HTML
+    for marker in (
+        "id='closed'",
+        "function backendLost",
+        "function startHeartbeat",
+        "function heartbeatOnce",
+        "'/api/ping?_='+Date.now()",
+        "heartbeatMisses>=3",
+        "function startRecovery",
+        "location.reload()",
+        "控制台重新启动后，这个页面会自动刷新恢复。",
+        "try{window.close();}catch(err){}",
+        "startHeartbeat();",
+        "id='closed-close'",
+    ):
+        assert marker in html, marker
+
+
+# ---------- 来源声明与授权（需求 FR-5） ----------
+
+
+def test_upload_records_source_declaration_and_license(tmp_path) -> None:
+    app = make_app(tmp_path)
+    result = app.upload(
+        file_name="IMG_CUST.jpg",
+        data=b"\xff\xd8\xff\xe0customer",
+        process="铸件",
+        sub_process="阀体",
+        summary="客户提供的阀体成品照",
+        source_type="customer_provided",
+        authorization="客户 A 2026-09 邮件授权，仅限官网与领英",
+        uploaded_by="张工",
+    )
+
+    assert result["ok"] is True
+    assert result["license_status"] == "licensed"
+
+    asset = app.state()["assets"][0]
+    assert asset["source_type"] == "customer_provided"
+    assert asset["license_status"] == "licensed"
+    assert asset["license_recorded"] is True
+    assert asset["authorization"] == "客户 A 2026-09 邮件授权，仅限官网与领英"
+    assert asset["uploaded_by"] == "张工"
+
+
+def test_upload_external_source_without_authorization_is_refused(tmp_path) -> None:
+    app = make_app(tmp_path)
+    with pytest.raises(LicenseDeclarationError, match="必须填写授权依据"):
+        app.upload(
+            file_name="IMG_NOAUTH.jpg",
+            data=b"\xff\xd8\xff\xe0noauth",
+            process="铸件",
+            sub_process="阀体",
+            summary="客户给的图，还没登记授权",
+            source_type="customer_provided",
+        )
+
+
+def test_http_upload_returns_400_when_authorization_is_missing(tmp_path) -> None:
+    app = make_app(tmp_path)
+    server, host, port, thread = _serve(app)
+    boundary = "----pulseLicense"
+    data = b"\xff\xd8\xff\xe0license"
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        fields = {
+            "process": "铸件",
+            "sub_process": "阀体",
+            "summary": "客户图，没写授权",
+            "source_type": "customer_provided",
+        }
+        conn.request(
+            "POST",
+            "/api/assets",
+            body=_multipart_body(boundary, fields, "IMG_L1.jpg", data),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        response = conn.getresponse()
+        refused = json.loads(response.read().decode("utf-8"))
+        assert response.status == 400, refused
+        assert refused["license_required"] is True
+        assert "授权依据" in refused["error"]
+
+        fields["authorization"] = "客户 B 微信确认，可用于官网"
+        fields["uploaded_by"] = "李工"
+        conn.request(
+            "POST",
+            "/api/assets",
+            body=_multipart_body(boundary, fields, "IMG_L2.jpg", data),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        response = conn.getresponse()
+        stored = json.loads(response.read().decode("utf-8"))
+        assert response.status == 200, stored
+        assert stored["license_status"] == "licensed"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert not (tmp_path / "菲美得产品图片" / "铸件" / "阀体" / "IMG_L1.jpg").exists()
+
+
+def test_upload_keeps_screen_review_flags_as_soft_hints(tmp_path) -> None:
+    """视觉识别说"画面里有客户文件"也不挡入库——只是标出来，发布前那关才拦。"""
+    describer = StubDescriber(review_flags=("customer_doc", "safety_issue"))
+    app = make_app(tmp_path, describer=describer)
+    result = app.upload(
+        file_name="IMG_BENCH.jpg",
+        data=b"\xff\xd8\xff\xe0bench",
+        process="厂区_场景",
+        sub_process="车间",
+    )
+
+    assert result["ok"] is True
+    assert result["review_flags"] == ["customer_doc", "safety_issue"]
+    assert result["review_source"] == "vision"
+    assert any("复核提示" in item for item in result["warnings"])
+
+    asset = app.state()["assets"][0]
+    assert asset["review_flags"] == ["customer_doc", "safety_issue"]
+    assert asset["review_labels"] == ["画面中有客户文件", "画面中有防护缺失"]
+    assert asset["review_blocking"] == ["customer_doc", "safety_issue"]
+
+    description = next(tmp_path.rglob("IMG_BENCH.md"))
+    text = description.read_text(encoding="utf-8")
+    assert 'review_flags: ["customer_doc", "safety_issue"]' in text
+    assert 'review_source: "vision"' in text
+
+
+def test_asset_card_shows_review_hints_without_blocking(tmp_path) -> None:
+    app = make_app(tmp_path)
+    app.upload(
+        file_name="IMG_HINT.jpg",
+        data=b"\xff\xd8\xff\xe0hint",
+        process="铸件",
+        sub_process="阀体",
+        summary="车间合影",
+        review_flags=("third_party_mark",),
+    )
+
+    payload = app.state()["assets"][0]
+
+    assert payload["review_flags"] == ["third_party_mark"]
+    assert payload["review_labels"] == ["画面中有他人商标/铭牌"]
+    assert payload["review_blocking"] == []

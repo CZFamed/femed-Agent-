@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import http.server
+import os
 import socket
 import threading
 
 import pulse
+from pulse.console import launcher
 from pulse.console.launcher import (
     ConsolePaths,
     build_app,
@@ -213,3 +215,313 @@ def test_create_desktop_shortcut_uses_runner(tmp_path) -> None:
     # 中文环境下面板输出必须按 UTF-8 解码，否则 GBK 解码会直接抛异常
     assert options[0].get("encoding") == "utf-8"
     assert options[0].get("errors") == "replace"
+
+
+URL = "http://127.0.0.1:8765/"
+EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+
+
+def test_open_browser_reuses_instance_with_same_integrity() -> None:
+    """同一完整性级别的浏览器已在跑：直接用它打开地址，不交给 ShellExecute。
+
+    2026-11-14 的事故：桌面整体在管理员权限下运行，Edge 也是管理员实例；
+    ShellExecute 却另起了一个普通权限的 Edge 去接管，于是弹「现有实例正在以
+    提升的权限运行，是否用普通权限重启现有实例？」。
+    """
+    spawned: list[list[str]] = []
+    fallback: list[str] = []
+
+    def spawn(argv):
+        spawned.append(list(argv))
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawn,
+        shell_open=fallback.append,
+        integrity=lambda: launcher.INTEGRITY_HIGH,
+        running=lambda: [(EDGE, launcher.INTEGRITY_HIGH)],
+    )
+    assert ok is True
+    assert spawned == [[EDGE, URL]]
+    assert fallback == [], "同一权限能直连时不该再走系统默认打开方式"
+
+
+def test_open_browser_falls_back_when_integrity_differs() -> None:
+    """启动器权限比已有浏览器低：先试着提权打开，提不了才交给系统。"""
+    spawned: list[list[str]] = []
+    fallback: list[str] = []
+    elevated: list[tuple[str, str]] = []
+
+    def elevate(exe: str, url: str) -> bool:
+        elevated.append((exe, url))
+        return False
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawned.append,
+        shell_open=fallback.append,
+        elevated_open=elevate,
+        integrity=lambda: launcher.INTEGRITY_MEDIUM,
+        running=lambda: [(EDGE, launcher.INTEGRITY_HIGH)],
+    )
+    assert ok is True
+    assert spawned == []
+    assert elevated == [(EDGE, URL)], "权限不一致时应先尝试用更高权限打开"
+    assert fallback == [URL], "提权失败只能交给系统（它会另起同权限实例去接管）"
+
+
+def test_open_browser_elevates_when_existing_browser_is_higher() -> None:
+    """已有 Edge 是管理员实例、启动器是普通权限：提权后直接交给它，不走系统默认。"""
+    spawned: list[list[str]] = []
+    fallback: list[str] = []
+    elevated: list[tuple[str, str]] = []
+
+    def elevate(exe: str, url: str) -> bool:
+        elevated.append((exe, url))
+        return True
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawned.append,
+        shell_open=fallback.append,
+        elevated_open=elevate,
+        integrity=lambda: launcher.INTEGRITY_MEDIUM,
+        running=lambda: [(EDGE, launcher.INTEGRITY_HIGH)],
+    )
+    assert ok is True
+    assert spawned == [], "提权后由 ShellExecute 拉起，不再自己 spawn"
+    assert elevated == [(EDGE, URL)]
+    assert fallback == []
+
+
+def test_open_browser_falls_back_when_browser_privilege_unknown() -> None:
+    """浏览器有进程的 token 读不到：先试提权，提不了就交给系统。"""
+    spawned: list[list[str]] = []
+    fallback: list[str] = []
+    elevated: list[str] = []
+
+    def elevate(exe: str, _url: str) -> bool:
+        elevated.append(exe)
+        return False
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawned.append,
+        shell_open=fallback.append,
+        elevated_open=elevate,
+        integrity=lambda: launcher.INTEGRITY_LOW,
+        running=lambda: [(EDGE, -1)],
+    )
+    assert ok is True
+    assert spawned == []
+    assert elevated == [EDGE]
+    assert fallback == [URL]
+
+
+def test_open_browser_falls_back_when_own_privilege_unknown() -> None:
+    spawned: list[list[str]] = []
+    fallback: list[str] = []
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawned.append,
+        shell_open=fallback.append,
+        integrity=lambda: None,
+        running=lambda: [(EDGE, launcher.INTEGRITY_LOW)],
+    )
+    assert ok is True
+    assert spawned == []
+    assert fallback == [URL]
+
+
+def test_open_browser_falls_back_without_running_browser() -> None:
+    fallback: list[str] = []
+    ok = launcher._open_browser(
+        URL,
+        spawn=lambda argv: None,
+        shell_open=fallback.append,
+        integrity=lambda: launcher.INTEGRITY_HIGH,
+        running=lambda: [],
+    )
+    assert ok is True
+    assert fallback == [URL]
+
+
+def test_open_browser_tries_next_browser_when_spawn_fails() -> None:
+    spawned: list[list[str]] = []
+    second = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+
+    def spawn(argv):
+        spawned.append(list(argv))
+        if len(spawned) == 1:
+            raise OSError("浏览器刚被卸载")
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawn,
+        shell_open=lambda _url: None,
+        integrity=lambda: launcher.INTEGRITY_HIGH,
+        running=lambda: [
+            (EDGE, launcher.INTEGRITY_HIGH),
+            (second, launcher.INTEGRITY_HIGH),
+        ],
+    )
+    assert ok is True
+    assert spawned == [[EDGE, URL], [second, URL]]
+
+
+def test_open_browser_falls_back_when_every_spawn_fails() -> None:
+    fallback: list[str] = []
+
+    def spawn(argv):
+        raise OSError("浏览器目录被锁")
+
+    ok = launcher._open_browser(
+        URL,
+        spawn=spawn,
+        shell_open=fallback.append,
+        integrity=lambda: launcher.INTEGRITY_HIGH,
+        running=lambda: [(EDGE, launcher.INTEGRITY_HIGH)],
+    )
+    assert ok is True
+    assert fallback == [URL]
+
+
+def test_browser_processes_entries_are_well_formed() -> None:
+    entries = launcher._browser_processes()
+    assert isinstance(entries, list)
+    for exe, level in entries:
+        assert isinstance(exe, str) and exe.lower().endswith(".exe")
+        assert isinstance(level, int)
+
+
+def test_integrity_level_reads_current_process() -> None:
+    level = launcher._integrity_level()
+    assert isinstance(level, int)
+    assert level > 0
+
+
+def test_focus_console_window_returns_bool() -> None:
+    assert isinstance(launcher._focus_console_window(), bool)
+
+
+def test_show_console_focuses_existing_window_before_launching(monkeypatch, capsys) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_focus_console_window", lambda: True)
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    launcher._show_console(URL, console_running=True)
+    assert opened == []
+    assert "切到前台" in capsys.readouterr().out
+
+
+def test_show_console_opens_url_in_running_browser_when_console_tab_not_visible(
+    monkeypatch, capsys
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_focus_console_window", lambda: False)
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x3000)
+    monkeypatch.setattr(launcher, "_browser_processes", lambda: [(EDGE, 0x3000)])
+    launcher._show_console(URL, console_running=True)
+    assert opened == [URL]
+
+
+def test_show_console_focuses_browser_when_privilege_mismatch(
+    monkeypatch, capsys
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_focus_console_window", lambda: False)
+    monkeypatch.setattr(launcher, "_focus_browser_window", lambda: True)
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x2000)
+    monkeypatch.setattr(launcher, "_browser_processes", lambda: [(EDGE, 0x3000)])
+    launcher._show_console(URL, console_running=True)
+    assert opened == []
+    out = capsys.readouterr().out
+    assert "浏览器切到前台" in out
+    assert URL in out
+
+
+def test_show_console_prints_url_when_running_and_no_window(
+    monkeypatch, capsys
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_focus_console_window", lambda: False)
+    monkeypatch.setattr(launcher, "_focus_browser_window", lambda: False)
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x2000)
+    monkeypatch.setattr(launcher, "_browser_processes", lambda: [(EDGE, 0x3000)])
+    launcher._show_console(URL, console_running=True)
+    assert opened == []
+    assert URL in capsys.readouterr().out
+
+def test_show_console_skips_launch_when_launcher_is_low(monkeypatch, capsys) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: launcher.INTEGRITY_LOW)
+    monkeypatch.setattr(launcher, "_browser_processes", list)
+    launcher._show_console(URL, console_running=False)
+    assert opened == []
+    out = capsys.readouterr().out
+    assert "低权限" in out
+    assert URL in out
+
+def test_show_console_launches_when_no_console_and_no_browser(
+    monkeypatch
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x2000)
+    monkeypatch.setattr(launcher, "_browser_processes", list)
+    launcher._show_console(URL, console_running=False)
+    assert opened == [URL]
+
+
+def test_show_console_skips_launch_when_browser_privilege_differs(
+    monkeypatch, capsys
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x1000)
+    monkeypatch.setattr(
+        launcher, "_browser_processes", lambda: [(EDGE, 0x3000)]
+    )
+    launcher._show_console(URL, console_running=False)
+    assert opened == []
+    assert URL in capsys.readouterr().out
+
+
+def test_show_console_launches_when_browser_privilege_matches(
+    monkeypatch
+) -> None:
+    opened: list[str] = []
+
+    monkeypatch.setattr(launcher, "_open_browser", opened.append)
+    monkeypatch.setattr(launcher, "_log_line", lambda _message: None)
+    monkeypatch.setattr(launcher, "_integrity_level", lambda: 0x3000)
+    monkeypatch.setattr(
+        launcher, "_browser_processes", lambda: [(EDGE, 0x3000)]
+    )
+    launcher._show_console(URL, console_running=False)
+    assert opened == [URL]
+
+def test_ancestor_levels_lists_current_process() -> None:
+    rows = launcher._ancestor_levels()
+    assert isinstance(rows, list)
+    assert rows
+    assert rows[0].startswith(f"{os.getpid()}:")
+

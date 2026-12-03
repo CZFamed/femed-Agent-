@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, ClassVar, Mapping, Sequence
 
 from pulse.api.approvals import BATCH_APPROVE, ApprovalService
-from pulse.api.errors import ApiResponse, bad_request, conflict, not_found, unsupported
+from pulse.api.errors import ApiResponse, bad_request, conflict, forbidden, not_found, unsupported
 from pulse.shared.enums import Platform, VariantStatus
 from pulse.shared.models import UnifiedPost
 
@@ -65,6 +65,9 @@ class ApiApp:
     posts: PostRegistry = field(default_factory=PostRegistry)
     #: 平台 → 账号绑定（`AccountBinding`）；提交 brief 时用它派生变体
     bindings: Mapping[str, Any] = field(default_factory=dict)
+    #: 发布前的素材复核闸门（`pulse.services.media.review.PublishReviewGate`）；
+    #: 未注入时退回补贴前的行为，只做授权状态判定
+    review: Any | None = None
     clock: Callable[[], datetime] = _now
 
     # ---------- 路由表（路径与契约 §7 逐字一致） ----------
@@ -167,6 +170,37 @@ class ApiApp:
                 variant_id=variant_id,
             )
         return post
+
+    def variant_media_records(self, variant_id: str) -> tuple[Any, ...]:
+        """变体引用的素材记录（`media_assets`）；内容域没接线时返回空。"""
+        store = getattr(self.content, "store", None)
+        getter = getattr(store, "media_for_variant", None)
+        if not callable(getter):
+            return ()
+        return tuple(getter(str(variant_id)))
+
+    def review_decision(
+        self,
+        variant_id: str,
+        *,
+        actor: str = "",
+        persist: bool = True,
+        allow_override: bool = False,
+        override_note: str = "",
+    ) -> Any | None:
+        """跑发布前的素材复核；没注入闸门时返回 None（退回补贴前行为）。"""
+        gate = self.review
+        if gate is None:
+            return None
+        records = self.variant_media_records(variant_id)
+        return gate.check(
+            str(variant_id),
+            records,
+            actor=actor,
+            persist=persist,
+            allow_override=allow_override,
+            override_note=override_note,
+        )
 
     def variant_payload(self, variant: Any) -> dict[str, Any]:
         payload = variant.as_payload() if hasattr(variant, "as_payload") else dict(variant)
@@ -393,23 +427,43 @@ class ApiApp:
         if schedule is None:
             raise not_found(f"找不到排期 {schedule_id}", schedule_id=schedule_id)
         post = self._post_for_variant(schedule.variant_id)
+        review_actor = str(body.get("actor") or actor or "system")
+        # 防护缺失这类拦截允许管理员写明理由豁免（涉密文件豁免不了，闸门自己会拒）；
+        # 豁免与原始判定都写进审核台账。
+        override_reason = str(body.get("override_reason") or "").strip()
+        # 发布前的素材复核（第 4 步）：涉密画面/未授权素材在这里拦下，
+        # 放行但带提示的照发，但判定已落审核台账（发了之后被问能拿出证据）。
+        review = self.review_decision(
+            schedule.variant_id,
+            actor=review_actor,
+            persist=not bool(body.get("dry_run", False)),
+            allow_override=bool(override_reason) and bool(body.get("force", False)),
+            override_note=override_reason,
+        )
+        if review is not None and not review.allowed:
+            raise forbidden(
+                f"素材审核未通过：{review.summary()}",
+                variant_id=schedule.variant_id,
+                findings=[item.as_payload() for item in review.findings],
+                decision=review.decision,
+            )
         plan = dispatcher.publish_now(
             schedule_id,
-            actor=str(body.get("actor") or actor or "system"),
+            actor=review_actor,
             force=bool(body.get("force", False)),
             unified_post_id=post.unified_post_id,
             now=self.clock(),
         )
-        return ApiResponse(
-            200,
-            {
-                "schedule_id": schedule_id,
-                "job_id": plan.job_id,
-                "status": plan.status,
-                "task_id": plan.task_id,
-                "reason": plan.reason,
-            },
-        )
+        payload: dict[str, Any] = {
+            "schedule_id": schedule_id,
+            "job_id": plan.job_id,
+            "status": plan.status,
+            "task_id": plan.task_id,
+            "reason": plan.reason,
+        }
+        if review is not None:
+            payload["media_review"] = review.as_payload()
+        return ApiResponse(200, payload)
 
     # ---------- 7) GET /api/v1/schedules/{schedule_id}/semi-auto ----------
 

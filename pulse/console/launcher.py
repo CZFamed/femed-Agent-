@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import os
 import socket
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from pulse import __version__ as PULSE_VERSION
@@ -92,16 +95,494 @@ def pick_port(preferred: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> int:
         return int(probe.getsockname()[1])
 
 
-def _open_browser(url: str) -> None:
-    """打开浏览器；打不开只提示，不影响服务。"""
-    try:
-        import webbrowser
+BROWSER_EXES = frozenset({"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe"})
 
-        webbrowser.open(url)
+# 完整性级别（TokenIntegrityLevel 里 SID 的最后一段）：低 / 中 / 高
+INTEGRITY_LOW = 0x1000
+INTEGRITY_MEDIUM = 0x2000
+INTEGRITY_HIGH = 0x3000
+
+
+def _token_apis():
+    """加载并声明 token 相关 Win32 API。
+
+    必须声明 argtypes/restype：x64 上句柄是 64 位，ctypes 缺省按 32 位 int
+    转换，句柄值一大就会被截断（GetCurrentProcess 返回的伪句柄 -1 直接报
+    OverflowError）。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+    advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    advapi32.GetSidSubAuthority.restype = ctypes.POINTER(ctypes.c_uint32)
+    return kernel32, advapi32, ctypes, wintypes
+
+
+def _token_integrity(kernel32, advapi32, ctypes, wintypes, handle) -> int | None:
+    """读进程 token 的完整性级别；读不到（权限不够）返回 None。"""
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(handle, 0x0008, ctypes.byref(token)):
+        return None
+    try:
+        buffer = (ctypes.c_ubyte * 256)()
+        returned = wintypes.DWORD()
+        if not advapi32.GetTokenInformation(
+            token, 25, buffer, 256, ctypes.byref(returned)
+        ):
+            return None
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        if not sid:
+            return None
+        count = int(advapi32.GetSidSubAuthorityCount(sid)[0])
+        if count <= 0:
+            return None
+        return int(advapi32.GetSidSubAuthority(sid, count - 1)[0])
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _integrity_level() -> int | None:
+    """当前进程的完整性级别（非 Windows / 读不到返回 None）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32, advapi32, ctypes, wintypes = _token_apis()
+        return _token_integrity(
+            kernel32, advapi32, ctypes, wintypes, kernel32.GetCurrentProcess()
+        )
+    except Exception:  # pragma: no cover - 老系统 / 受限环境
+        return None
+
+
+def _browser_pids() -> list[tuple[int, str]]:
+    """用 ``tasklist`` 找出所有浏览器进程：``[(进程号, 映像名)]``。
+
+    不用 ``psapi.EnumProcesses``：进程如果被塞进受限的 job（控制台在有些环境里
+    就是这样跑的），它只能看到系统里一小部分进程，会漏掉真正在跑的浏览器主进程。
+    """
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - 环境异常
+        return []
+    pids: list[tuple[int, str]] = []
+    for row in csv.reader((completed.stdout or "").splitlines()):
+        if len(row) < 2:
+            continue
+        name = row[0].strip().lower()
+        if name not in BROWSER_EXES:
+            continue
+        try:
+            pids.append((int(row[1].strip()), name))
+        except ValueError:
+            continue
+    return pids
+
+
+def _browser_processes() -> list[tuple[str, int]]:
+    """正在运行的浏览器：``[(exe 路径, 完整性级别)]``，按 exe 路径去重。
+
+    同一个浏览器有几十个子进程（主进程高权限、渲染进程低权限，有的 token 还
+    读不到），取其中**能读到的最高的级别**——它决定了已有实例实际能按哪个权限
+    去接管新请求。
+
+    非 Windows / 枚举失败返回空列表。
+    """
+    if sys.platform != "win32":
+        return []
+    pids = _browser_pids()
+    if not pids:
+        return []
+    try:
+        kernel32, advapi32, ctypes, wintypes = _token_apis()
+    except Exception:  # pragma: no cover - 不应该发生
+        return []
+    levels: dict[str, list[int]] = {}
+    for pid, name in pids:
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            levels.setdefault(name, [])
+            continue
+        try:
+            buffer = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buffer))
+            if not kernel32.QueryFullProcessImageNameW(
+                handle, 0, buffer, ctypes.byref(size)
+            ):
+                levels.setdefault(name, [])
+                continue
+            exe = buffer.value
+            if Path(exe).name.lower() not in BROWSER_EXES:
+                continue
+            level = _token_integrity(kernel32, advapi32, ctypes, wintypes, handle)
+            bucket = levels.setdefault(exe, [])
+            if level is not None:
+                bucket.append(level)
+        finally:
+            kernel32.CloseHandle(handle)
+    result: list[tuple[str, int]] = []
+    for exe, values in sorted(levels.items()):
+        result.append((exe, max(values) if values else -1))
+    return result
+
+
+CONSOLE_WINDOW_MARK = "Pulse 素材库控制台"
+BROWSER_WINDOW_MARKS = ("和另外", " - 用户配置")
+
+
+def _visible_window_titles() -> list[tuple[int, str]]:
+    """列出所有可见顶层窗口：``[(句柄, 标题)]``。"""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        windows: list[tuple[int, str]] = []
+
+        def visit(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            buffer = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, buffer, 512)
+            if buffer.value:
+                windows.append((int(hwnd), buffer.value))
+            return True
+
+        user32.EnumWindows(callback_type(visit), 0)
+        return windows
+    except Exception:  # pragma: no cover - 老系统 / 受限环境
+        return []
+
+
+def _focus_window(handle: int) -> bool:
+    """把窗口恢复并切到前台；成功返回 True。"""
+    if not handle:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.ShowWindow(handle, 9)  # SW_RESTORE：从最小化恢复
+        user32.SetForegroundWindow(handle)
+        return True
+    except Exception:  # pragma: no cover - 老系统 / 受限环境
+        return False
+
+
+def _console_window_handle() -> int | None:
+    """找已经在浏览器里打开的控制台页面（按窗口标题识别）。"""
+    for handle, title in _visible_window_titles():
+        if CONSOLE_WINDOW_MARK in title:
+            return handle
+    return None
+
+
+def _browser_window_handle() -> int | None:
+    """主浏览器窗口：标题形如「… 和另外 12 个页面 - 用户配置 1 - Microsoft Edge」。"""
+    for handle, title in _visible_window_titles():
+        if "Edge" not in title and "Firefox" not in title:
+            continue
+        if any(mark in title for mark in BROWSER_WINDOW_MARKS):
+            return handle
+    return None
+
+
+def _focus_console_window() -> bool:
+    """把已经打开的控制台标签页切到前台；成功返回 True。"""
+    return _focus_window(_console_window_handle())
+
+
+def _focus_browser_window() -> bool:
+    """把浏览器主窗口切到前台（不保证停在哪一个标签页）；成功返回 True。"""
+    return _focus_window(_browser_window_handle())
+
+def _ancestor_levels(limit: int = 4) -> list[str]:
+    """向上列出父进程链（进程号、影像名、完整性级别），排查权限问题用。"""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32, advapi32, _, _ = _token_apis()
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+
+        class BasicInformation(ctypes.Structure):
+            _fields_ = [
+                ("Reserved1", ctypes.c_void_p),
+                ("PebBaseAddress", ctypes.c_void_p),
+                ("Reserved2", ctypes.c_void_p * 2),
+                ("UniqueProcessId", ctypes.c_void_p),
+                ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+            ]
+
+        rows: list[str] = []
+        pid = int(ctypes.windll.kernel32.GetCurrentProcessId())
+        for _ in range(limit):
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                rows.append(f"{pid}:open-failed")
+                break
+            parent = 0
+            try:
+                info = BasicInformation()
+                status = ntdll.NtQueryInformationProcess(
+                    handle, 0, ctypes.byref(info), ctypes.sizeof(info), None
+                )
+                level = _token_integrity(kernel32, advapi32, ctypes, wintypes, handle)
+                buffer = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(len(buffer))
+                ok = kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buffer, ctypes.byref(size)
+                )
+                name = Path(buffer.value).name if ok else "?"
+                rows.append(f"{pid}:{name}:{hex(level) if level else '?'}")
+                if status != 0:
+                    break
+                parent = int(info.InheritedFromUniqueProcessId or 0)
+            finally:
+                kernel32.CloseHandle(handle)
+            if parent <= 0 or parent == pid:
+                break
+            pid = parent
+        return rows
+    except Exception:  # pragma: no cover - 老系统 / 受限环境
+        return []
+
+
+def _log_line(message: str) -> None:
+    """把启动器的关键判断追加到本地日志，方便排查「双击没反应/弹权限提示」。
+
+    优先写仓库里的 ``.pulse/launcher.log``（和台账同目录，便于随产品一起查看），
+    写不了再退到用户的 LOCALAPPDATA。两处都失败就静默跳过——日志永远不该影响启动。
+    """
+    row = "%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message)
+    candidates = [project_root() / ".pulse" / "launcher.log"]
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP")
+    if base:
+        candidates.append(Path(base) / "PulseConsole" / "launcher.log")
+    for path in candidates:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(row)
+            return
+        except OSError:  # pragma: no cover - 日志目录不可写
+            continue
+
+
+def _shell_open_elevated(exe: str, url: str) -> bool:
+    """用管理员权限的 ShellExecute 打开页面，返回是否已发起。
+
+    只在「已有浏览器实例的权限比启动器高、或读不到它权限」时使用：提权到同一
+    级别后再把页面交给它，避免 Edge 弹出「现有实例正在以提升的权限运行」。
+    """
+    if sys.platform != "win32":  # pragma: no cover - 非 Windows
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+    result = shell32.ShellExecuteW(None, "runas", exe, url, None, 1)
+    return int(result) > 32
+
+
+def _open_browser(
+    url: str,
+    *,
+    spawn=subprocess.Popen,
+    shell_open=None,
+    elevated_open=None,
+    integrity=_integrity_level,
+    running=_browser_processes,
+) -> bool:
+    """打开浏览器，返回是否已发起打开动作。
+
+    优先挑**和当前进程同一完整性级别**、已经在运行的浏览器，直接用它的 exe
+    打开地址：同权限的进程会并进已有的浏览器实例，不会出现权限冲突提示；
+    没有把握时才交给系统默认打开方式（ShellExecute 会另起一个浏览器进程）。
+
+    2026-11-14 踩过：桌面整体在管理员权限下运行，Edge 也是管理员实例；启动器
+    用 ``webbrowser.open`` 打开地址时，系统另起了一个普通权限的 Edge 去接管，
+    Edge 于是弹「现有实例正在以提升的权限运行，是否用普通权限重启现有实例？」。
+    """
+    my_level = integrity()
+    try:
+        browsers = running()
+    except Exception:  # pragma: no cover - 枚举失败不影响打开页面
+        browsers = []
+    _log_line(
+        "open url=%s pid=%s level=%s browsers=%s"
+        % (
+            url,
+            os.getpid(),
+            hex(my_level) if my_level is not None else None,
+            [(Path(exe).name, level) for exe, level in browsers],
+        )
+    )
+    if my_level is not None:
+        for exe, level in browsers:
+            if level <= 0 or level != my_level:
+                continue
+            try:
+                spawn([exe, url])
+                print(f"  已在运行中的浏览器里打开页面：{Path(exe).name}")
+                _log_line(f"spawn same-level ok: {exe}")
+                return True
+            except OSError:
+                _log_line(f"spawn failed: {exe}")
+                continue
+    if my_level is not None:
+        for exe, level in browsers:
+            if 0 < level <= my_level:
+                continue
+            opener = elevated_open or _shell_open_elevated
+            try:
+                opened = bool(opener(exe, url))
+            except Exception:  # pragma: no cover - 提权被拒绝
+                opened = False
+            if opened:
+                print(f"  已用与浏览器一致的权限打开页面：{Path(exe).name}")
+                _log_line(f"elevated ok: {exe} (target level {level})")
+                return True
+            _log_line(f"elevated failed: {exe} (target level {level})")
+            break
+    if browsers:
+        print(
+            "  检测到浏览器正在运行，但权限和启动器不一致；如果弹出权限提示，"
+            "请先完全退出浏览器（关掉所有窗口）再双击启动器。"
+        )
+        _log_line("fallback shell open after mismatch")
+    try:
+        if shell_open is not None:
+            shell_open(url)
+        else:
+            import webbrowser
+
+            webbrowser.open(url)
+        _log_line("fallback shell open ok")
+        return True
     except Exception:  # pragma: no cover - 浏览器不可用不影响服务
         print("浏览器未自动打开，请手动复制上面的地址到浏览器。")
+        _log_line("fallback shell open failed")
+        return False
 
 
+def _show_console(url: str, *, console_running: bool) -> None:
+    """打开控制台页面：能复用已开的窗口就复用，权限不一致时不启动浏览器。
+
+    启动器现在以高权限运行（见 bat 里的完整性标签修复），所以「在已开着的浏览器里
+    新开一个标签页」是安全的：同权限的 Edge/Chrome 会直接并入已有窗口，不会弹
+    「现有实例正在以提升的权限运行」。只有权限确实对不上时才退回只打印地址。
+    """
+    if console_running:
+        if _focus_console_window():
+            print("  控制台页面已经在浏览器里打开，已帮你切到前台。")
+            _log_line("focused existing console window")
+            return
+        my_level = _integrity_level()
+        browsers = _browser_processes()
+        same_level = [
+            exe
+            for exe, level in browsers
+            if my_level is not None and level > 0 and level == my_level
+        ]
+        if same_level or not browsers:
+            _open_browser(url)
+            _log_line("opened console url in running browser")
+            return
+        if _focus_browser_window():
+            print("  已把浏览器切到前台，请手动打开控制台页面：")
+            print(f"    {url}")
+            _log_line("focused browser window; opening skipped due to privilege mismatch")
+            return
+        print("  控制台已经在运行，这次没有启动浏览器。请手动打开：")
+        print(f"    {url}")
+        _log_line("console running; browser not launched")
+        return
+
+    my_level = _integrity_level()
+    if my_level == INTEGRITY_LOW:
+        print("  控制台已启动。启动器当前是低权限运行（工作区文件带的低完整性标签），")
+        print("  为了避免弹权限提示，这次不自动打开浏览器。请手动打开：")
+        print(f"    {url}")
+        _log_line("launcher is low integrity; browser not launched")
+        return
+    browsers = _browser_processes()
+    same_level = [
+        exe
+        for exe, level in browsers
+        if my_level is not None and level > 0 and level == my_level
+    ]
+    if same_level or not browsers:
+        _open_browser(url)
+        return
+    print("  控制台已启动。检测到浏览器已在运行但权限和启动器不一致，")
+    print("  这次没有自动打开浏览器（否则会弹权限提示）。请手动打开：")
+    print(f"    {url}")
+    _log_line("console started; browser privilege differs; not launching")
 def _has_listener(host: str, port: int, *, timeout: float = 0.4) -> bool:
     """该端口上是否已经有人在监听（connect 成功即视为占用）。"""
     if port <= 0:
@@ -317,6 +798,16 @@ def run(
     print(f"  品牌：{BRAND_NAME}")
     print(f"  版本：{PULSE_VERSION}")
     print(RULE)
+    _log_line(
+        "start version=%s pid=%s cwd=%s argv=%s ancestors=%s"
+        % (
+            PULSE_VERSION,
+            os.getpid(),
+            Path.cwd(),
+            sys.argv[1:],
+            _ancestor_levels(),
+        )
+    )
     if not paths.ready:
         print("启动失败：没有找到下面这些文件夹——")
         for item in paths.missing:
@@ -332,7 +823,7 @@ def run(
         print(f"  访问地址：{url}")
         print(RULE)
         if open_browser:
-            _open_browser(url)
+            _show_console(url, console_running=True)
         return 0
 
     app = build_app(paths)
@@ -354,7 +845,7 @@ def run(
     print(RULE)
 
     if open_browser:
-        _open_browser(url)
+        _show_console(url, console_running=False)
     try:
         server.serve_forever()
     except KeyboardInterrupt:  # pragma: no cover - 手工关闭窗口
