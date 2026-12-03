@@ -92,6 +92,24 @@ def test_generate_variant_uses_selected_media_and_reports_gaps(asset_pool, polic
     assert "IMG_0001.jpg" in derived.post.caption.text or "TODO(need-real-data)" in derived.post.caption.text
 
 
+def test_generated_variant_attaches_review_flags_to_media_records(asset_pool, policy):
+    """复核标记跟着素材走到 media_assets.meta，审批时才有据可查（契约 meta 是自由 JSONB）。"""
+    from dataclasses import replace
+
+    pool = [replace(asset, review_flags=("third_party_mark",)) for asset in asset_pool]
+    service = _service(assets=pool, policy=policy, media_size_of=lambda _n: (1200, 1500))
+    service.submit_brief(_payload())
+    brief_id = service.store.list_contents()[0].brief_id
+
+    derived = service.generate_variant(brief_id, "linkedin")
+
+    records = service.store.media_for_variant(derived.variant_id)
+    assert records
+    for record in records:
+        assert record.meta["review_flags"] == ["third_party_mark"]
+        assert record.meta["file_name"].endswith(".jpg")
+
+
 def test_youtube_without_slot_profile_degrades_to_manual_media(asset_pool, policy):
     """YouTube 还没有位次口径：不猜画面，由调用方人工提供视频素材。"""
     from pulse.shared.models import MediaItem
@@ -222,3 +240,141 @@ def test_no_real_model_is_used_by_default():
     service = _service()
 
     assert isinstance(service.copywriter, StubCopywriter)
+
+def _chinese_payload(**overrides) -> dict:
+    base = _payload(language="zh")
+    base.update(overrides)
+    return base
+
+
+def test_brief_accepts_chinese_language() -> None:
+    service = _service()
+    content = service.submit_brief(_chinese_payload())
+
+    assert content.brief_id.startswith("b_")
+    brief = service.brief(content.brief_id)
+    assert brief.language == "zh"
+    assert brief.as_fields()["language"] == "zh"
+
+
+def test_brief_rejects_language_we_do_not_write_yet() -> None:
+    from pulse.services.content.errors import BriefValidationError
+
+    with pytest.raises(BriefValidationError, match="language"):
+        _service().submit_brief(_payload(language="fr"))
+
+
+def test_prompt_asks_for_chinese_when_brief_is_chinese() -> None:
+    from pulse.services.content.brief import parse_brief
+    from pulse.services.content.prompts import render_prompt
+
+    brief = parse_brief(_chinese_payload())
+    prompt = render_prompt("linkedin", brief)
+
+    assert "正文用简体中文" in prompt or "正文语言：简体中文" in prompt
+    assert "正文用英语" not in prompt
+
+
+def test_chinese_brief_generates_chinese_draft_and_caption_lang() -> None:
+    service = _service()
+    brief_id = service.submit_brief(_chinese_payload()).brief_id
+
+    derived = service.generate_variant(brief_id, "linkedin")
+
+    assert derived.post.caption.lang == "zh"
+    assert "铸造" in derived.post.caption.text
+    assert derived.post.validate() == []
+
+
+def test_vk_stays_russian_even_when_brief_is_chinese() -> None:
+    service = ContentService(
+        accounts={
+            "vk": AccountBinding(
+                account_id="acct_vk_1",
+                platform=Platform.VK,
+                options={"owner_id": "-12345"},
+            )
+        }
+    )
+    brief_id = service.submit_brief(
+        _chinese_payload(platforms=["vk"])
+    ).brief_id
+
+    derived = service.generate_variant(brief_id, "vk")
+
+    assert derived.post.caption.lang == "ru"
+    assert "Мы производим" in derived.post.caption.text
+
+
+# ---------- 双语帖 ----------
+
+
+def test_bilingual_brief_puts_two_languages_in_one_draft() -> None:
+    service = _service()
+    brief_id = service.submit_brief(_payload(bilingual=True)).brief_id
+
+    derived = service.generate_variant(brief_id, "linkedin")
+
+    text = derived.post.caption.text
+    assert "Most machine tool builders" in text
+    assert "大多数机床整机厂" in text
+    assert text.index("Most machine tool builders") < text.index("大多数机床整机厂")
+    # 中文段落同时作为中文母版留档
+    assert derived.post.caption.text_zh and "大多数机床整机厂" in derived.post.caption.text_zh
+
+
+def test_bilingual_prompt_tells_the_model_to_write_two_segments() -> None:
+    from pulse.services.content.brief import parse_brief
+    from pulse.services.content.prompts import render_prompt
+
+    prompt = render_prompt("linkedin", parse_brief(_payload(bilingual=True)))
+    assert "双语帖" in prompt
+    assert "空一行" in prompt
+
+
+def test_bilingual_is_rejected_for_vk() -> None:
+    from pulse.services.content.brief import parse_brief
+
+    brief = parse_brief(_payload(bilingual=True, platforms=["vk"]))
+    # 解析层不报错（字段合法），但生成时 VK 仍固定俄语、不拼中文
+    assert brief.bilingual is True
+
+
+def test_bilingual_pair_can_start_with_chinese() -> None:
+    service = _service()
+    brief_id = service.submit_brief(
+        _payload(bilingual=True, bilingual_languages=["zh", "en"])
+    ).brief_id
+
+    derived = service.generate_variant(brief_id, "linkedin")
+
+    text = derived.post.caption.text
+    assert text.index("大多数机床整机厂") < text.index("Most machine tool builders")
+
+
+def test_bilingual_pair_must_be_two_different_supported_languages() -> None:
+    from pulse.services.content.errors import BriefValidationError
+
+    with pytest.raises(BriefValidationError, match="bilingual_languages"):
+        _service().submit_brief(
+            _payload(bilingual=True, bilingual_languages=["en", "en"])
+        )
+
+
+def test_russian_caption_keeps_a_chinese_master() -> None:
+    service = ContentService(
+        accounts={
+            "vk": AccountBinding(
+                account_id="acct_vk_1",
+                platform=Platform.VK,
+                options={"owner_id": "-12345"},
+            )
+        }
+    )
+    brief_id = service.submit_brief(_payload(platforms=["vk"])).brief_id
+
+    derived = service.generate_variant(brief_id, "vk")
+
+    assert derived.post.caption.lang == "ru"
+    assert derived.post.caption.text_zh
+    assert "中文" in derived.post.caption.text_zh

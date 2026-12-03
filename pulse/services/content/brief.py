@@ -31,8 +31,9 @@ DEFAULT_BUDGET_MEDIA = 3
 #: 预算下限：低于这个值的配置几乎必然熔断，属于配置错误
 MIN_TOKEN_BUDGET = 1_000
 
-#: 目前只支持英语 brief（英语是客户文案主语言；中英对照在生成阶段产出）
-SUPPORTED_LANGUAGES: frozenset[str] = frozenset({"en"})
+#: brief 允许的正文语言：英语是客户文案主语言，中文用于中文市场/渠道；
+#: VK 的俄语由平台规则强制，不在 brief 里选
+SUPPORTED_LANGUAGES: frozenset[str] = frozenset({"en", "zh"})
 
 #: brief 允许出现的字段。出现未知字段一律报错，避免"写了没人读"的静默丢失
 ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -42,6 +43,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "target_audience",
         "platforms",
         "language",
+        "bilingual",
+        "bilingual_languages",
         "brand_guide_id",
         "budget_media",
         "token_budget",
@@ -79,6 +82,10 @@ class Brief:
     target_audience: str
     platforms: tuple[Platform, ...]
     language: str = "en"
+    #: 双语帖：正文里先第一语言、空一行再第二语言
+    bilingual: bool = False
+    #: 双语的两段语言顺序（仅 en/zh 可用；默认英中）
+    bilingual_languages: tuple[str, ...] = ("en", "zh")
     brand_guide_id: str | None = None
     budget_media: int = DEFAULT_BUDGET_MEDIA
     token_budget: int = DEFAULT_TOKEN_BUDGET
@@ -106,6 +113,8 @@ class Brief:
             "target_audience": self.target_audience,
             "platforms": [item.value for item in self.platforms],
             "language": self.language,
+            "bilingual": self.bilingual,
+            "bilingual_languages": list(self.bilingual_languages),
             "cta": self.cta or "",
             "extra_terms": list(self.extra_terms),
         }
@@ -161,11 +170,29 @@ def parse_brief(payload: Mapping[str, Any]) -> Brief:
                 deduped.append(item)
         platforms = deduped
 
+    bilingual = bool(payload.get("bilingual"))
+    raw_pair = payload.get("bilingual_languages")
+    if raw_pair in (None, ""):
+        bilingual_languages = ("en", "zh")
+    elif isinstance(raw_pair, (list, tuple)) and len(raw_pair) == 2:
+        bilingual_languages = tuple(str(item).strip().lower() for item in raw_pair)
+    else:
+        bilingual_languages = ()
+    if bilingual and (
+        len(bilingual_languages) != 2
+        or bilingual_languages[0] == bilingual_languages[1]
+        or any(item not in SUPPORTED_LANGUAGES for item in bilingual_languages)
+    ):
+        errors.append(
+            "bilingual_languages 需要两种不同的语言（可选："
+            + "、".join(sorted(SUPPORTED_LANGUAGES))
+            + "），例如 [\"en\", \"zh\"]"
+        )
     language = str(payload.get("language") or "en").strip().lower()
     if language not in SUPPORTED_LANGUAGES:
         errors.append(
-            f"language 目前只支持 {'、'.join(sorted(SUPPORTED_LANGUAGES))}（客户文案以英语为主，"
-            "中英对照由生成阶段产出；VK 的俄语由英语母版翻译派生）"
+            f"language 目前只支持 {'、'.join(sorted(SUPPORTED_LANGUAGES))}（英语是客户文案主语言；"
+            "中文用于中文市场/渠道；VK 的俄语由平台规则强制，不需要在这里选）"
         )
 
     budget_media_raw = payload.get("budget_media", DEFAULT_BUDGET_MEDIA)
@@ -225,6 +252,8 @@ def parse_brief(payload: Mapping[str, Any]) -> Brief:
         target_audience=audience,
         platforms=tuple(platforms),
         language=language,
+        bilingual=bilingual,
+        bilingual_languages=bilingual_languages,
         brand_guide_id=brand_guide_id,
         budget_media=budget_media,
         token_budget=token_budget,

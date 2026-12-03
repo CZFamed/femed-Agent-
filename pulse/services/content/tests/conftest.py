@@ -21,6 +21,7 @@ def make_asset(
     summary: str = "",
     keywords: tuple[str, ...] = (),
     is_legacy: bool = True,
+    review_flags: tuple[str, ...] = (),
 ) -> MediaAsset:
     """造一条素材（不使用任何真实素材库文件）。"""
     return MediaAsset(
@@ -34,6 +35,7 @@ def make_asset(
         keywords=keywords,
         added_at=None,
         is_legacy=is_legacy,
+        review_flags=review_flags,
     )
 
 

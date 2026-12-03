@@ -56,6 +56,8 @@ class VariantDraft:
     platform: Platform
     text: str
     text_zh: str | None = None
+    #: 正文语言（``en`` / ``zh`` / ``ru``）；VK 由平台规则固定为 ``ru``
+    language: str = "en"
     title: str | None = None
     hashtags: tuple[str, ...] = ()
     media: tuple[MediaItem, ...] = ()
@@ -142,7 +144,11 @@ def build_unified_post(
         account_id=account.account_id,
         source_id=source_id,
         variant_id=variant_id or new_variant_id(),
-        caption=Caption(text=draft.text, lang="ru" if platform is Platform.VK else "en", text_zh=draft.text_zh),
+        caption=Caption(
+            text=draft.text,
+            lang="ru" if platform is Platform.VK else (draft.language or "en"),
+            text_zh=draft.text_zh,
+        ),
         media=tuple(draft.media),
         content_type=_content_type_of(draft),
         title=draft.title,
@@ -216,14 +222,19 @@ def media_items_from_picks(
     契约要求图片必须带宽高、视频必须带时长，靠默认值凑数等于伪造素材参数，
     上层还会拿它做比例校验，编出来的数字会一路错到平台侧。
 
+    许可状态同样**原样取自素材**：不再把每张图都写成 ``owned``。许可证是
+    ``pending``（授权待确认）的素材直接拒绝生成——契约 §2 只允许 owned | licensed，
+    把它降级成 owned 混过去，等于让 A4 版权规则永远不触发。
+
     Raises:
-        ContentError: 素材尺寸或时长取不到真实值（附上文件名，便于补数据）。
+        ContentError: 素材许可状态不可发布，或尺寸/时长取不到真实值。
     """
     items: list[MediaItem] = []
     for pick in picks:
         file_name = str(getattr(pick, "file_name", "") or "")
         if not file_name:
             continue
+        license_status = _publishable_license_status(pick, file_name)
         is_video = file_name.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))
         if is_video:
             duration = duration_of(file_name) if duration_of else None
@@ -238,7 +249,7 @@ def media_items_from_picks(
                     kind="video",
                     url=f"{base_url}/{file_name}",
                     mime="video/mp4",
-                    license_status="owned",
+                    license_status=license_status,
                     duration_s=float(duration),
                 )
             )
@@ -256,9 +267,25 @@ def media_items_from_picks(
                 kind="image",
                 url=f"{base_url}/{file_name}",
                 mime="image/jpeg",
-                license_status="owned",
+                license_status=license_status,
                 width=int(size[0]),
                 height=int(size[1]),
             )
         )
     return tuple(items)
+
+
+#: 契约（INTERFACES.md §2 / §5）允许写进 UnifiedPost 的许可状态。
+PUBLISHABLE_LICENSE_STATUSES = frozenset({"owned", "licensed"})
+
+
+def _publishable_license_status(pick: Any, file_name: str) -> str:
+    """取素材的许可状态；取不到或不可发布时失败关闭（按 pending 处理）。"""
+    status = str(getattr(pick, "license_status", "") or "").strip().lower() or "pending"
+    if status not in PUBLISHABLE_LICENSE_STATUSES:
+        raise ContentError(
+            f"素材 {file_name} 的许可状态是「{status}」，不能进入发布"
+            "（需求 FR-5：外部素材须先人工授权登记；契约只允许 owned/licensed）",
+            details={"file_name": file_name, "license_status": status},
+        )
+    return status

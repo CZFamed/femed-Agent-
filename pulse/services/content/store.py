@@ -188,9 +188,16 @@ class ContentStore:
         items: Iterable[MediaItem],
         *,
         oss_key_for: Any = None,
+        media_meta: Iterable[Mapping[str, Any]] | None = None,
     ) -> tuple[MediaAssetRecord, ...]:
-        """把素材登记到变体上（``license_status`` 原样带过来，供版权审计）。"""
+        """把素材登记到变体上（``license_status`` 原样带过来，供版权审计）。
+
+        ``media_meta`` 与 ``items`` 按下标对齐，用来补"这批素材在素材库里的身份"
+        （file_name / 素材 ID / 复核标记）。契约 §6 的 ``meta`` 本来就是自由 JSONB
+        （注释写的是"尺寸/时长/拍摄日期/内容标签"），复核标记放在这里不用改契约。
+        """
         self.get_variant(variant_id)  # 变体不存在时直接报错，避免挂空
+        extra_meta = tuple(media_meta or ())
         created: list[MediaAssetRecord] = []
         for index, item in enumerate(items, start=1):
             kind = item.kind.value if hasattr(item.kind, "value") else str(item.kind)
@@ -200,18 +207,24 @@ class ContentStore:
                 else str(item.license_status)
             )
             oss_key = oss_key_for(item) if callable(oss_key_for) else item.url
+            # source 是"素材归属"：自己拍的才算 owned，其余（客户授权/图库授权）
+            # 记 licensed。契约 media_assets.source 只有 owned|licensed 两个值，
+            # 所以这里跟着 license_status 走，不能再一律写 owned。
+            source = "owned" if license_status == "owned" else "licensed"
+            extra = dict(extra_meta[index - 1]) if index - 1 < len(extra_meta) else {}
             record = MediaAssetRecord(
                 id=f"{variant_id}_m{index}",
                 variant_id=variant_id,
                 kind=kind,
                 oss_key=str(oss_key),
-                source="owned",
+                source=source,
                 license_status=license_status,
                 meta={
                     "mime": item.mime,
                     "width": item.width,
                     "height": item.height,
                     "duration_s": item.duration_s,
+                    **extra,
                 },
             )
             self._media.append(record)

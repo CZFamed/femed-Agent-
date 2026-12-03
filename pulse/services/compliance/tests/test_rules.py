@@ -136,3 +136,65 @@ def test_block_findings_sort_before_warnings():
 
     severities = [item.severity for item in findings]
     assert severities == sorted(severities, key=lambda item: 0 if item is ComplianceSeverity.BLOCK else 1)
+
+
+# ---- 素材画面复核标记（第 4 步：涉密与防护缺失拦下，他人商标提示）
+
+
+def test_customer_document_review_flag_is_blocked():
+    findings = RuleEngine().evaluate(
+        _view(media=(MediaView(license_status="owned", review_flags=("customer_doc",)),))
+    )
+
+    hit = next(item for item in findings if item.rule == "copyright.customer_document")
+    assert hit.severity is ComplianceSeverity.BLOCK
+    assert hit.position["field"] == "media[0].review_flags"
+    assert "涉密" in hit.message
+
+
+def test_missing_protection_blocks_and_third_party_mark_is_a_warning():
+    findings = RuleEngine().evaluate(
+        _view(
+            media=(
+                MediaView(
+                    license_status="owned", review_flags=("safety_issue", "third_party_mark")
+                ),
+            )
+        )
+    )
+
+    severity = {item.rule: item.severity for item in findings}
+    assert severity["safety.missing_protection"] is ComplianceSeverity.BLOCK
+    assert severity["copyright.third_party_mark"] is ComplianceSeverity.WARN
+
+
+def test_clean_media_has_no_copyright_findings():
+    assert not [rule for rule in _rules(_view()) if rule.startswith("copyright.")]
+
+
+def test_media_review_rule_is_registered_once():
+    from pulse.services.compliance import RULES
+
+    ids = [rule.id for rule in RULES]
+    assert ids.count("copyright.media_review") == 1
+
+
+def test_variant_record_fields_carry_review_flags():
+    class _Record:
+        fields = {
+            "caption": {"text": "x" * 700},
+            "hashtags": ["#casting", "#foundry", "#machining"],
+            "media": [
+                {
+                    "license_status": "licensed",
+                    "file_name": "line.jpg",
+                    "review_flags": ["third_party_mark"],
+                }
+            ],
+        }
+
+    view = VariantView.from_variant_record(_Record(), platform="linkedin")
+
+    assert view.media[0].file_name == "line.jpg"
+    assert view.media[0].review_flags == ("third_party_mark",)
+    assert view.media[0].license_status == "licensed"

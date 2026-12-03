@@ -213,6 +213,7 @@ def test_derive_variants_is_all_or_nothing():
 def test_media_items_require_real_size_instead_of_defaults():
     class _Pick:
         file_name = "IMG_9999.jpg"
+        license_status = "owned"
 
     with pytest.raises(ContentError) as exc:
         media_items_from_picks([_Pick()], size_of=lambda _name: None)
@@ -223,6 +224,7 @@ def test_media_items_require_real_size_instead_of_defaults():
 def test_media_items_require_real_duration_for_video():
     class _Pick:
         file_name = "clip.mp4"
+        license_status = "owned"
 
     with pytest.raises(ContentError) as exc:
         media_items_from_picks([_Pick()], size_of=lambda _name: (1200, 900), duration_of=lambda _n: None)
@@ -230,12 +232,27 @@ def test_media_items_require_real_duration_for_video():
     assert "取不到真实时长" in str(exc.value)
 
 
-def test_media_items_are_registered_as_owned():
+def test_media_items_carry_the_assets_real_license_status():
+    """许可状态必须原样取自素材，不能再一律写成 owned。"""
+
     class _Pick:
         file_name = "IMG_0001.jpg"
+        license_status = "licensed"
 
     items = media_items_from_picks([_Pick()], size_of=lambda _name: (1200, 1500))
 
-    assert items[0].license_status == "owned"
+    assert items[0].license_status == "licensed"
     assert items[0].width == 1200
     assert items[0].validate() == []
+
+
+def test_media_items_refuse_pending_or_unrecorded_licenses():
+    """来源没登记（取不到许可状态）按 pending 处理，直接拒绝发布。"""
+
+    class _Pick:
+        file_name = "IMG_0002.jpg"
+
+    with pytest.raises(ContentError) as exc:
+        media_items_from_picks([_Pick()], size_of=lambda _name: (1200, 1500))
+
+    assert "不能进入发布" in str(exc.value)

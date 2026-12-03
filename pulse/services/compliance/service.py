@@ -87,20 +87,38 @@ class ComplianceService:
 
     # ---------- 判定 ----------
 
-    def check(self, view: VariantView, *, checked_at: datetime | None = None) -> ComplianceOutcome:
+    def check(
+        self,
+        view: VariantView,
+        *,
+        checked_at: datetime | None = None,
+        append: bool = False,
+    ) -> ComplianceOutcome:
         """跑一遍规则集并把 finding 落库（拿 ID），返回判定结果。
 
         `checked_at` 目前只用于留痕（finding 本身不带时间列，时间在库里那一行上）。
+
+        ``append=True`` 时**不覆盖**该变体已有的 finding，而是并进去（同一条规则
+        同一条消息只留一份）。审批时用这个模式：既保留之前人工 check 的结论，
+        又补上刚查到的素材记录（授权/复核标记），不会把旧拦截"洗掉"。
         """
         moment = checked_at or datetime.now(timezone.utc)
         raw = self.engine.evaluate(view)
         stored: list[Finding] = []
+        existing = (
+            list(self.findings_for(view.variant_id)) if append else []
+        )
+        seen = {(item.rule, item.message) for item in existing}
         for item in raw:
-            maybe_id = self._store(item)
-            stored.append(maybe_id)
-        self._by_variant[view.variant_id] = [int(item.id) for item in stored if item.id]
+            if append and (item.rule, item.message) in seen:
+                continue
+            seen.add((item.rule, item.message))
+            stored.append(self._store(item))
+        keep = [int(item.id) for item in existing if item.id]
+        self._by_variant[view.variant_id] = keep + [int(item.id) for item in stored if item.id]
         del moment  # 时间由调用方的库表负责；这里不做假时间字段
-        return ComplianceOutcome(variant_id=view.variant_id, findings=tuple(stored))
+        findings = self.findings_for(view.variant_id)
+        return ComplianceOutcome(variant_id=view.variant_id, findings=findings)
 
     def _store(self, item: Finding) -> Finding:
         finding_id = self._next_id

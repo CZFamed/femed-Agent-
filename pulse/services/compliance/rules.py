@@ -91,6 +91,57 @@ def rule_media_license(view: VariantView) -> Iterable[Finding]:
     return findings
 
 
+def rule_media_review(view: VariantView) -> Iterable[Finding]:
+    """素材画面复核：客户文件涉密、防护缺失直接拦；他人商标只提示确认。
+
+    复核标记来自入库时的视觉识别（见 `pulse.services.media.review`）。它是"提示"
+    不是"判决"——所以他人商标只给 WARN；涉密与防护缺失给 BLOCK，
+    其中防护缺失可在发布闸门由管理员写明理由豁免（本规则只报事实）。
+    """
+    findings: list[Finding] = []
+    for index, item in enumerate(view.media):
+        flags = {str(flag).strip().lower() for flag in item.review_flags}
+        where = {"field": f"media[{index}].review_flags", "value": sorted(flags)}
+        if "customer_doc" in flags:
+            findings.append(
+                Finding(
+                    rule="copyright.customer_document",
+                    severity=ComplianceSeverity.BLOCK,
+                    message=(
+                        f"素材 {index + 1} 拍到客户文件/图纸屏/订单标签：涉密，不得发布；"
+                        "确需使用请裁掉画面中的文件部分或重新拍摄"
+                    ),
+                    position=where,
+                )
+            )
+        if "safety_issue" in flags:
+            findings.append(
+                Finding(
+                    rule="safety.missing_protection",
+                    severity=ComplianceSeverity.BLOCK,
+                    message=(
+                        f"素材 {index + 1} 画面里有防护缺失（护罩打开/未戴护目镜或耳塞/"
+                        "吊装物下方站人/无劳保鞋）：这是欧洲买家供应商审核会直接看的一项，"
+                        "建议补拍或裁剪后发布"
+                    ),
+                    position=where,
+                )
+            )
+        if "third_party_mark" in flags:
+            findings.append(
+                Finding(
+                    rule="copyright.third_party_mark",
+                    severity=ComplianceSeverity.WARN,
+                    message=(
+                        f"素材 {index + 1} 画面中有他人商标/铭牌/水印：发布前需确认不会造成"
+                        "品牌混淆或侵权（必要时裁掉）"
+                    ),
+                    position=where,
+                )
+            )
+    return findings
+
+
 # --------------------------------------------------------------------------
 # W2-A4-3 敏感词（B2B 工业向最小集，词表在 data/sensitive_words.json）
 # --------------------------------------------------------------------------
@@ -287,6 +338,12 @@ RULES: tuple[Rule, ...] = (
         severity=ComplianceSeverity.BLOCK,
         description="素材授权：pending 或状态不明一律硬拦截",
         check=rule_media_license,
+    ),
+    Rule(
+        id="copyright.media_review",
+        severity=ComplianceSeverity.BLOCK,
+        description="素材画面复核：客户文件涉密与防护缺失拦下，他人商标只提示",
+        check=rule_media_review,
     ),
     Rule(
         id="sensitive.terms",

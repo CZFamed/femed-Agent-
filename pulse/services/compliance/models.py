@@ -44,6 +44,25 @@ class MediaView:
     kind: str = "image"
     url: str = ""
     source: str = ""
+    file_name: str = ""
+    #: 视觉识别给出的复核标记（face / third_party_mark / customer_doc）
+    review_flags: tuple[str, ...] = ()
+
+
+def _review_flags(value: Any) -> tuple[str, ...]:
+    """把复核标记读成去重元组；来源可能是列表，也可能是 {flag: bool} 字典。"""
+    if isinstance(value, Mapping):
+        items = [str(key) for key, flag in value.items() if flag]
+    elif isinstance(value, str):
+        items = [value]
+    else:
+        items = [str(item) for item in (value or ()) if item]
+    seen: list[str] = []
+    for item in items:
+        flag = item.strip().lower()
+        if flag and flag not in seen:
+            seen.append(flag)
+    return tuple(seen)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,23 +83,37 @@ class VariantView:
     options: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_variant_record(cls, record: Any, *, platform: str | None = None) -> "VariantView":
+    def from_variant_record(
+        cls,
+        record: Any,
+        *,
+        platform: str | None = None,
+        media: Sequence[MediaView] | None = None,
+    ) -> "VariantView":
         """从 A1 的 `VariantRecord`（或等价对象）构造视图。
 
         只读 `fields` 里的公开键，不 import A1 的模块——契约 §9 要求单向依赖，
         而且合规判定不该跟内容域的实现细节绑在一起。
+
+        显式传入 ``media`` 时以它为准（审批时从 ``media_assets`` 记录补上复核标记，
+        那份数据比变体 fields 里的缓存更权威）。
         """
         fields = dict(getattr(record, "fields", {}) or {})
         caption = fields.get("caption") or {}
-        media = tuple(
-            MediaView(
-                license_status=str(item.get("license_status") or LicenseStatus.OWNED.value),
-                kind=str(item.get("kind") or "image"),
-                url=str(item.get("url") or ""),
+        if media is None:
+            media = tuple(
+                MediaView(
+                    license_status=str(item.get("license_status") or LicenseStatus.OWNED.value),
+                    kind=str(item.get("kind") or "image"),
+                    url=str(item.get("url") or ""),
+                    file_name=str(item.get("file_name") or ""),
+                    review_flags=_review_flags(item.get("review_flags")),
+                )
+                for item in (fields.get("media") or ())
+                if isinstance(item, Mapping)
             )
-            for item in (fields.get("media") or ())
-            if isinstance(item, Mapping)
-        )
+        else:
+            media = tuple(media)
         return cls(
             variant_id=str(getattr(record, "id", "") or ""),
             platform=str(platform or getattr(record, "platform", "") or ""),
