@@ -9,8 +9,10 @@ import pytest
 
 from pulse.services.media.captions import (
     BANNED_PHRASES,
+    CAPTION_LANGUAGES,
     CAPTION_SPECS,
     CaptionSpec,
+    build_caption_instructions,
     caption_spec,
     count_emoji,
     generate_caption,
@@ -236,16 +238,48 @@ def test_generate_caption_normalises_hashtags() -> None:
     assert result.hashtags == ("#casting", "#foundry", "#machinetools"), "缺 # 要自动补"
 
 
-def test_generate_caption_keeps_english_master_for_vk() -> None:
+def test_generate_caption_keeps_chinese_master_for_vk() -> None:
     text = "Отливки и механообработка на одном заводе. " * 20
     client = _client(
-        json.dumps({"text": text, "hashtags": ["#литьё"], "text_en": "Casting and machining."})
+        json.dumps({"text": text, "hashtags": ["#литьё"], "text_zh": "铸造与机加工在同一厂区完成。"})
     )
     result = generate_caption(
         VisionConfig(api_key="k"), platform="vk", materials=[_material()], client=client
     )
     assert result.language == "ru"
-    assert result.text_en == "Casting and machining."
+    assert result.text_zh == "铸造与机加工在同一厂区完成。"
+
+
+def test_every_platform_asks_for_a_chinese_master() -> None:
+    """中文母版不再是 VK 专属：四个平台的提示词都要它，字段名统一 text_zh。"""
+    for key, spec in CAPTION_SPECS.items():
+        instructions = build_caption_instructions(spec)
+        assert "中文母版" in instructions, key
+        assert "text_zh" in instructions, key
+        assert "英语母版" not in instructions, key
+
+
+def test_generate_caption_accepts_legacy_text_en_field() -> None:
+    """模型偶尔还按旧字段名回 text_en，母版不能因此整个丢掉。"""
+    text = "x" * 700
+    client = _client(
+        json.dumps({"text": text, "hashtags": ["#casting"], "text_en": "中文对照。"})
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"), platform="linkedin", materials=[_material()], client=client
+    )
+    assert result.text_zh == "中文对照。"
+
+
+def test_missing_chinese_master_is_warned_not_blocked() -> None:
+    text = "x" * 700
+    client = _client(json.dumps({"text": text, "hashtags": ["#casting"]}))
+    result = generate_caption(
+        VisionConfig(api_key="k"), platform="linkedin", materials=[_material()], client=client
+    )
+    assert result.text_zh == ""
+    assert any("中文母版" in item for item in result.warnings)
+    assert "中文母版" in {check.name for check in result.checks}
 
 
 def test_generate_caption_rejects_unknown_platform() -> None:
@@ -266,3 +300,268 @@ def test_generate_caption_rejects_empty_text() -> None:
         generate_caption(
             VisionConfig(api_key="k"), platform="linkedin", materials=[_material()], client=client
         )
+
+
+# ---------- 语言可选 ----------
+
+
+def _capturing_client(payload_text: str, captured: list[dict]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": payload_text}],
+                    }
+                ]
+            },
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_caption_languages_cover_english_chinese_and_russian() -> None:
+    assert set(CAPTION_LANGUAGES) == {"en", "zh", "ru"}
+    assert CAPTION_LANGUAGES["en"] == "英语"
+    assert CAPTION_LANGUAGES["zh"] == "中文"
+    assert CAPTION_LANGUAGES["ru"] == "俄语"
+
+
+def test_generate_caption_honours_requested_language() -> None:
+    text = "我们在同一厂区完成铸造与粗加工，覆盖机床整机厂的外协需求。" * 12
+    captured: list[dict] = []
+    client = _capturing_client(
+        json.dumps({"text": text, "hashtags": ["#铸造", "#机床"]}, ensure_ascii=False),
+        captured,
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        language="zh",
+    )
+    assert result.language == "zh"
+    assert result.text == text
+    # 中文正文本身就是母版：不再逼模型另写一份 text_zh，也不该告警缺母版
+    assert result.text_zh == text
+    assert not any("中文母版" in item for item in result.warnings)
+    sent = json.dumps(captured[0], ensure_ascii=False)
+    assert "简体中文" in sent
+    assert "正文语言" in sent
+
+
+def test_generate_caption_rejects_unsupported_language() -> None:
+    with pytest.raises(ValueError, match="不支持的短文语言"):
+        generate_caption(
+            VisionConfig(api_key="k"),
+            platform="linkedin",
+            materials=[_material()],
+            client=_client(json.dumps({"text": "x" * 700, "hashtags": ["#a"]})),
+            language="fr",
+        )
+
+
+def test_validate_caption_checks_the_chosen_language() -> None:
+    english = "x" * 700
+    checks, _ = validate_caption(_spec(), english, ("#a",), language="zh")
+    assert _check(checks, "中文").ok is False, "英文正文不能冒充中文短文"
+
+    chinese = "我们的铸造与粗加工在同一厂区完成。" * 40
+    checks, _ = validate_caption(_spec(), chinese, ("#a",), language="zh")
+    assert _check(checks, "中文").ok is True
+
+    checks, _ = validate_caption(_spec(language="ru"), chinese, ("#a",))
+    assert _check(checks, "俄语").ok is False
+
+
+# ---------- 双语短文（中英同帖） ----------
+
+
+def test_bilingual_caption_puts_both_languages_in_one_post() -> None:
+    english = "Most machine tool builders do not own a foundry. " * 10
+    chinese = "大多数机床整机厂并没有自己的铸造厂。" * 12
+    captured: list[dict] = []
+    client = _capturing_client(
+        json.dumps({"text": english, "text_alt": chinese, "hashtags": ["#casting"]}, ensure_ascii=False),
+        captured,
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+    )
+    # 一条帖里两段：英文在前、空行、中文在后
+    assert result.text == f"{english.strip()}\n\n{chinese.strip()}"
+    assert result.text_alt == chinese
+    assert result.alt_language == "zh"
+    assert result.language == "en"
+    assert result.text_zh == chinese
+    assert result.as_payload()["bilingual"] is True
+    # 两段都要做语言校验
+    assert _check(result.checks, "英语").ok is True
+    assert _check(result.checks, "中文").ok is True
+    sent = json.dumps(captured[0], ensure_ascii=False)
+    assert "双语" in sent
+    assert "text_alt" in sent
+
+
+def test_bilingual_caption_defaults_to_russian_then_chinese_on_vk() -> None:
+    """VK 是唯一的俄语平台：不指定语言对时默认俄语在前、中文母版在后。
+
+    以前这里按「非中文即英中」兜底，VK 的双语帖会变成英语 + 中文，
+    与 MEDIA_LIBRARY.md §2.11「俄语，另存中文母版」直接冲突。
+    """
+    russian = "Большинство станкостроительных заводов не имеет собственного цеха. " * 5
+    chinese = "大多数机床整机厂并没有自己的铸造厂，铸造与粗加工通常分开报价。" * 8
+    captured: list[dict] = []
+    client = _capturing_client(
+        json.dumps(
+            {"text": russian, "text_alt": chinese, "hashtags": ["#casting", "#machining"]},
+            ensure_ascii=False,
+        ),
+        captured,
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="vk",
+        materials=[_material(summary="阀体铸造与粗加工")],
+        client=client,
+        bilingual=True,
+    )
+    assert result.text == f"{russian.strip()}\n\n{chinese.strip()}"
+    assert result.language == "ru"
+    assert result.alt_language == "zh"
+    sent = json.dumps(captured[0], ensure_ascii=False)
+    assert "第一段用俄语" in sent
+    assert "第二段用中文" in sent
+
+
+def test_bilingual_caption_follows_the_chosen_primary_language() -> None:
+    english = "Most machine tool builders do not own a foundry. " * 10
+    chinese = "大多数机床整机厂并没有自己的铸造厂。" * 12
+    client = _client(
+        json.dumps({"text": chinese, "text_alt": english, "hashtags": ["#铸造"]}, ensure_ascii=False)
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        language="zh",
+        bilingual=True,
+    )
+    assert result.text == f"{chinese.strip()}\n\n{english.strip()}"
+    assert result.language == "zh"
+    assert result.alt_language == "en"
+
+
+def test_bilingual_caption_accepts_any_language_pair() -> None:
+    russian = "Мы производим отливки и черновую обработку. " * 10
+    english = "We cast and pre-machine under one roof. " * 10
+    client = _client(
+        json.dumps({"text": russian, "text_alt": english, "hashtags": ["#casting"]}, ensure_ascii=False)
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="vk",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+        pair=("ru", "en"),
+    )
+    assert result.language == "ru"
+    assert result.alt_language == "en"
+    assert result.text == f"{russian.strip()}\n\n{english.strip()}"
+
+
+def test_bilingual_without_chinese_still_keeps_a_chinese_master() -> None:
+    english = "We cast and pre-machine under one roof. " * 10
+    russian = "Мы льём и обрабатываем детали на одном производстве. " * 10
+    master_text = "我们在同一座工厂完成铸造与粗加工。" * 6
+    client = _client(
+        json.dumps(
+            {"text": english, "text_alt": russian, "text_zh": master_text, "hashtags": ["#casting"]},
+            ensure_ascii=False,
+        )
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+        pair=("en", "ru"),
+    )
+
+    assert result.text_zh == master_text
+    master = [check for check in result.checks if check.name == "中文母版"]
+    assert master and master[0].ok is True
+    assert not any("没有中文母版" in warning for warning in result.warnings)
+
+
+def test_bilingual_length_is_checked_per_segment() -> None:
+    english = "We cast and pre-machine under one roof. " * 10
+    russian = ("Мы льём и обрабатываем детали на одном производстве. " * 40).strip()
+    client = _client(
+        json.dumps({"text": english, "text_alt": russian, "hashtags": ["#casting"]}, ensure_ascii=False)
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+        pair=("en", "ru"),
+    )
+
+    length = [check for check in result.checks if check.name == "长度"]
+    assert length and length[0].ok is False
+    assert "第 1 段" in length[0].detail and "第 2 段" in length[0].detail
+    assert "每段要求" in length[0].detail
+
+
+def test_bilingual_caption_rejects_identical_languages() -> None:
+    with pytest.raises(ValueError, match="不能相同"):
+        generate_caption(
+            VisionConfig(api_key="k"),
+            platform="linkedin",
+            materials=[_material()],
+            client=_client(json.dumps({"text": "x" * 700, "hashtags": ["#a"]})),
+            bilingual=True,
+            pair=("en", "en"),
+        )
+
+
+def test_bilingual_caption_rejects_unknown_pair_language() -> None:
+    with pytest.raises(ValueError, match="不支持的短文语言"):
+        generate_caption(
+            VisionConfig(api_key="k"),
+            platform="linkedin",
+            materials=[_material()],
+            client=_client(json.dumps({"text": "x" * 700, "hashtags": ["#a"]})),
+            bilingual=True,
+            pair=("en", "fr"),
+        )
+
+
+def test_bilingual_caption_splits_text_when_model_forgets_text_alt() -> None:
+    english = "Most machine tool builders do not own a foundry. " * 10
+    chinese = "大多数机床整机厂并没有自己的铸造厂。" * 12
+    client = _client(
+        json.dumps({"text": f"{english}\n\n{chinese}", "hashtags": ["#casting"]}, ensure_ascii=False)
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+    )
+    assert result.text_alt == chinese
+    assert result.text == f"{english.strip()}\n\n{chinese.strip()}"

@@ -57,7 +57,17 @@ CAPTION_MAX_TOKENS = 8000
 #: 正文一个字都出不来；降到 low 后思考收敛到 1,000–3,000 token 且正常产出。
 CAPTION_REASONING_EFFORT = "low"
 
+#: 短文正文可选的语言（key → 界面显示名）。
+#: 默认跟随平台规格（``CaptionSpec.language``）：LinkedIn/Facebook/TikTok 英语、VK 俄语。
+CAPTION_LANGUAGES: dict[str, str] = {
+    "en": "英语",
+    "zh": "中文",
+    "ru": "俄语",
+}
+
 _CYRILLIC_PATTERN = re.compile(r"[\u0400-\u04FF]")
+_CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_PATTERN = re.compile(r"[A-Za-z]")
 _EMOJI_PATTERN = re.compile(
     "[" 
     "\U0001F300-\U0001FAFF"
@@ -190,7 +200,7 @@ CAPTION_SPECS: dict[str, CaptionSpec] = {
         link_rule="外链可以直接放正文（VK 外链降权较轻）",
         link_in_body_allowed=True,
         style_rules=(
-            "对外文案用俄语；同时保留一份英语母版供复用与审校",
+            "对外文案用俄语；中文只作内部母版，不要贴进帖子",
             "语气比 LinkedIn 更正式、更完整，可用企业介绍式叙述",
             "标签 2–5 个，可含西里尔字母",
             "前 2–3 行决定是否被展开",
@@ -222,7 +232,11 @@ class CaptionResult:
     text: str
     hashtags: tuple[str, ...]
     first_comment: str = ""
-    text_en: str = ""
+    text_zh: str = ""
+    #: 双语短文里第二语言的完整正文（仅在 ``bilingual`` 时非空）
+    text_alt: str = ""
+    #: 第二语言（``text_alt`` 的语言 key）
+    alt_language: str = ""
     checks: tuple[CaptionCheck, ...] = ()
     warnings: tuple[str, ...] = ()
 
@@ -237,7 +251,10 @@ class CaptionResult:
             "platform": self.platform,
             "language": self.language,
             "text": self.text,
-            "text_en": self.text_en,
+            "text_zh": self.text_zh,
+            "text_alt": self.text_alt,
+            "alt_language": self.alt_language,
+            "bilingual": bool(self.text_alt),
             "hashtags": list(self.hashtags),
             "first_comment": self.first_comment,
             "full_text": self.full_text,
@@ -252,24 +269,70 @@ def count_emoji(text: str) -> int:
 
 
 def validate_caption(
-    spec: CaptionSpec, text: str, hashtags: Iterable[str]
+    spec: CaptionSpec,
+    text: str,
+    hashtags: Iterable[str],
+    text_zh: str = "",
+    *,
+    language: str | None = None,
+    languages: tuple[str, ...] = (),
+    segment_lengths: tuple[str, ...] = (),
 ) -> tuple[tuple[CaptionCheck, ...], tuple[str, ...]]:
-    """按规格逐条校验，返回 ``(校验结果, 警告)``。"""
+    """按规格逐条校验，返回 ``(校验结果, 警告)``。
+
+    ``language`` 是**本次实际生成正文的语言**（默认跟随平台规格）。
+    它只影响语言类校验（俄语看西里尔字母、中文看汉字）与"中文母版"提示。
+
+    ``languages`` 用于双语短文：逐个语言检查正文里是否真的有那段文字
+    （英语看拉丁字母、中文看汉字、俄语看西里尔字母）。
+
+    ``text_zh`` 是中文母版：母版缺失不拦发布，但会提示补一份——
+    没有中文对照，俄语/英语正文对不对、能不能复用到别的市场，没人能复核。
+
+    ``segment_lengths`` 用于双语短文：平台的字数上限是**按每段**算的，
+    传进来就逐段校验，而不是拿两段合并后的总长度去卡。
+    """
+    lang = language or spec.language
     tags = [str(tag).strip() for tag in hashtags if str(tag).strip()]
     body = text or ""
     checks: list[CaptionCheck] = []
     warnings: list[str] = []
 
     length = len(body)
-    in_range = spec.min_chars <= length <= spec.max_chars
-    checks.append(
-        CaptionCheck(
-            "长度",
-            in_range,
-            f"{length} 字符（要求 {spec.length_text}）"
-            + ("" if in_range else ("，偏短" if length < spec.min_chars else "，偏长")),
+    segments = [part for part in (segment_lengths or ()) if part]
+    if len(segments) > 1:
+        segment_sizes = [len(part) for part in segments]
+        out_of_range = [
+            index
+            for index, size in enumerate(segment_sizes)
+            if not spec.min_chars <= size <= spec.max_chars
+        ]
+        detail = "；".join(
+            f"第 {index + 1} 段 {size} 字符" for index, size in enumerate(segment_sizes)
+        ) + f"（每段要求 {spec.length_text}）"
+        checks.append(
+            CaptionCheck(
+                "长度",
+                not out_of_range,
+                detail
+                + (
+                    ""
+                    if not out_of_range
+                    else "，偏短" if any(segment_sizes[i] < spec.min_chars for i in out_of_range)
+                    else "，偏长"
+                ),
+            )
         )
-    )
+    else:
+        in_range = spec.min_chars <= length <= spec.max_chars
+        checks.append(
+            CaptionCheck(
+                "长度",
+                in_range,
+                f"{length} 字符（要求 {spec.length_text}）"
+                + ("" if in_range else ("，偏短" if length < spec.min_chars else "，偏长")),
+            )
+        )
 
     tag_ok = spec.hashtag_min <= len(tags) <= spec.hashtag_max
     checks.append(
@@ -313,23 +376,80 @@ def validate_caption(
     else:
         checks.append(CaptionCheck("外链位置", True, "正文无链接；" + spec.link_rule))
 
-    if spec.language == "ru":
-        has_ru = bool(_CYRILLIC_PATTERN.search(body))
-        checks.append(
-            CaptionCheck("俄语", has_ru, "含西里尔字母" if has_ru else "未见西里尔字母，可能不是俄语")
-        )
+    for item in (languages or (lang,)):
+        if item == "ru":
+            has_ru = bool(_CYRILLIC_PATTERN.search(body))
+            checks.append(
+                CaptionCheck("俄语", has_ru, "含西里尔字母" if has_ru else "未见西里尔字母，可能不是俄语")
+            )
+        elif item == "zh":
+            has_zh = bool(_CJK_PATTERN.search(body))
+            checks.append(
+                CaptionCheck("中文", has_zh, "含汉字" if has_zh else "未见汉字，可能不是中文")
+            )
+        elif item == "en":
+            has_en = bool(_LATIN_PATTERN.search(body))
+            checks.append(
+                CaptionCheck("英语", has_en, "含拉丁字母" if has_en else "未见拉丁字母，可能不是英语")
+            )
 
     fold_preview = body[: spec.fold_chars].strip()
     checks.append(
         CaptionCheck("折叠区", bool(fold_preview), f"前 {spec.fold_chars} 字符内是否有钩子：" + fold_preview[:60])
     )
+
+    master = (text_zh or "").strip()
+    language_set = set(languages or (lang,))
+    if lang == "zh":
+        # 正文本身就是中文，不需要再附一份中文母版
+        checks.append(CaptionCheck("中文母版", True, "正文即中文，无需另附母版"))
+    elif languages and "zh" in language_set:
+        # 双语里已经有一段中文，母版就是那段，不必再单独要一份
+        checks.append(CaptionCheck("中文母版", True, "双语含中文段，母版即正文中的中文"))
+    elif languages and "zh" not in language_set:
+        # 英文 + 俄语之类不含中文的组合：正文里没有中文，但仍要一份中文母版供审校
+        if not master:
+            warnings.append(
+                "没有中文母版：建议补一份中文对照（审校、复用到别的语言市场都靠它）。"
+            )
+        checks.append(
+            CaptionCheck(
+                "中文母版",
+                bool(master),
+                f"{len(master)} 字符" if master else "缺失，建议补一份中文对照",
+            )
+        )
+    else:
+        if not master:
+            warnings.append(
+                "没有中文母版：建议补一份中文对照（审校、复用到别的语言市场都靠它）。"
+            )
+        checks.append(
+            CaptionCheck(
+                "中文母版",
+                bool(master),
+                f"{len(master)} 字符" if master else "缺失，建议补一份中文对照",
+            )
+        )
     return tuple(checks), tuple(warnings)
 
 
 def build_caption_instructions(
-    spec: CaptionSpec, profile: PlatformProfile | None = None
+    spec: CaptionSpec,
+    profile: PlatformProfile | None = None,
+    *,
+    language: str | None = None,
+    bilingual: tuple[str, str] | None = None,
 ) -> str:
-    """按报告拼出系统提示词。"""
+    """按报告拼出系统提示词。
+
+    ``language`` 是本次要生成的正文语言（默认跟随 ``spec.language``）：
+    英语 → 另附中文母版供审校；中文 → 正文即母版，不再另附；
+    俄语 → 另附中文母版（VK 的既有做法）。
+
+    ``bilingual`` 是双语短文的 ``(第一段语言, 第二段语言)``：同一帖里先写第一段、
+    空一行再写第二段，两段各自完整可读；此时不再单独要 ``text_zh`` 母版。
+    """
     lines = [
         "你是沧州菲美得（工业铸件与粗加工一体化，河北沧州）的海外社媒文案。",
         f"现在要写出 **{spec.name}** 平台的帖子短文，严格遵循下面的模式。",
@@ -347,19 +467,60 @@ def build_caption_instructions(
         f"【折叠位置】前 {spec.fold_chars} 字符决定读者是否展开，钩子必须落在这里",
         f"【外链】{spec.link_rule}",
     ]
-    if spec.language == "ru":
-        lines.append("【语言】正文用俄语；同时给出一份英语母版 text_en 供复用与审校")
+    fields: list[str] = ["text（正文）", "hashtags（标签数组）"]
+    if bilingual is not None:
+        first, second = bilingual
+        first_label = CAPTION_LANGUAGES.get(first, first)
+        second_label = CAPTION_LANGUAGES.get(second, second)
+        lines.append(
+            f"【语言】双语帖：正文分两段，第一段用{first_label}，空一行后第二段用{second_label}。"
+            "两段各自完整可读、事实一致，第二段按目标语言习惯写，不要逐字硬译；"
+            f"**每段各自控制在 {spec.length_text} 以内**（平台按每段计字数，不是两段合并）；"
+            "标签只在末尾出现一次，用第一段的语言。"
+        )
+        if "zh" in (first, second):
+            lines.append(
+                "【中文母版】两段里已经有一段中文：text_zh 就填那段中文（原文照抄，不要重写）。"
+            )
+        else:
+            lines.append(
+                "【中文母版】另外给出一份**中文母版** text_zh：把两段正文的中文意思写成一版"
+                "（供公司内部审校与复用，不随帖发布）；数字、顺序与正文一致，不要另写更夸张的版本。"
+            )
+        fields.append("text_alt（第二段完整正文）")
+        fields.append("text_zh（中文母版）")
+        if spec.needs_first_comment:
+            fields.append("first_comment（第一条评论；用第一段语言，链接用 [link] 占位）")
     else:
-        lines.append("【语言】英语")
+        lang = language or spec.language
+        if lang == "ru":
+            lines.append(
+                "【语言】正文用俄语；同时给出一份**中文母版** text_zh"
+                "（正文的中文直译，供公司内部审校与复用，不对外发布）"
+            )
+        elif lang == "zh":
+            lines.append(
+                "【语言】正文用**简体中文**（面向能读中文的客户/渠道）；"
+                "text_zh 可留空——正文本身就是中文母版"
+            )
+        else:
+            lines.append(
+                "【语言】正文用英语；同时给出一份**中文母版** text_zh"
+                "（正文的中文直译，供公司内部审校与复用，不对外发布）"
+            )
     if profile is not None:
         lines.append(f"【该平台素材口径】画幅 {profile.aspect}，{profile.shot_count}，{profile.form}")
     for rule in spec.style_rules:
         lines.append(f"- {rule}")
-    fields = ["text（正文）", "hashtags（标签数组）"]
-    if spec.language == "ru":
-        fields.append("text_en（英语母版）")
-    if spec.needs_first_comment:
-        fields.append("first_comment（第一条评论；链接用 [link] 占位）")
+    if bilingual is None:
+        lang = language or spec.language
+        if lang != "zh":
+            lines.append(
+                "中文母版与正文一一对应：意思、顺序、数字都照正文来，不要另写一版更夸张的中文。"
+            )
+            fields.append("text_zh（中文母版）")
+        if spec.needs_first_comment:
+            fields.append("first_comment（第一条评论；链接用 [link] 占位）")
     lines.append("")
     lines.append("只输出 JSON，字段：" + "、".join(fields) + "。")
     return "\n".join(lines)
@@ -438,22 +599,74 @@ def generate_caption(
     materials: Iterable[Any],
     client: Any | None = None,
     extra_note: str = "",
+    language: str | None = None,
+    bilingual: bool = False,
+    pair: tuple[str, str] | None = None,
 ) -> CaptionResult:
     """按平台规格生成短文，并返回校验结果。
 
     ``materials`` 是已召回的素材（``MediaAsset`` 或 ``RecallPick`` 均可，
     只要有 ``file_name`` / ``category`` / ``summary`` / ``keywords``）。
+
+    ``language`` 是正文语言（``en`` / ``zh`` / ``ru``），默认跟随平台规格
+    （LinkedIn/Facebook/TikTok 英语、VK 俄语）；传中文即生成中文正文。
+
+    ``bilingual`` 为真时生成**双语帖**：同一帖里先写第一段、空一行再写第二段。
+    ``pair`` 指定两段的语言 ``(第一段, 第二段)``，可任选 ``en`` / ``zh`` / ``ru``，
+    两段不能相同；不传 ``pair`` 时按旧规则取中英——``language`` 选中文则中文在前，
+    其余英文在前。
     """
     spec = caption_spec(platform)
     if spec is None:
         raise ValueError(f"不支持的平台：{platform!r}（可选：{', '.join(CAPTION_SPECS)}）")
+    lang = (language or spec.language or "").strip().lower()
+    if lang not in CAPTION_LANGUAGES:
+        allowed = "、".join(f"{key}（{label}）" for key, label in CAPTION_LANGUAGES.items())
+        raise ValueError(f"不支持的短文语言：{language!r}（可选：{allowed}）")
+    first = second = ""
+    if bilingual or pair:
+        if pair:
+            first = str(pair[0] or "").strip().lower()
+            second = str(pair[1] or "").strip().lower()
+            for item in (first, second):
+                if item not in CAPTION_LANGUAGES:
+                    allowed = "、".join(
+                        f"{key}（{label}）" for key, label in CAPTION_LANGUAGES.items()
+                    )
+                    raise ValueError(f"不支持的短文语言：{item!r}（可选：{allowed}）")
+        else:
+            # 默认语言对跟随正文语言：中文帖中→英，俄语帖（VK）俄→中（中文母版），
+            # 其余英→中。VK 是唯一的俄语平台，不能默认退回英中。
+            first, second = {
+                "zh": ("zh", "en"),
+                "ru": ("ru", "zh"),
+            }.get(lang, ("en", "zh"))
+        if first == second:
+            raise ValueError("双语的两段语言不能相同，请换一种语言。")
+        bilingual = True
     if not config.enabled:
         raise ValueError("未配置视觉模型 Key，无法生成短文（见 .env 的 PULSE_VISION_API_KEY）。")
 
+    primary = first if bilingual else lang
+    secondary = second if bilingual else ""
     profile = platform_profile(spec.key)
-    instructions = build_caption_instructions(spec, profile)
+    instructions = build_caption_instructions(
+        spec,
+        profile,
+        language=lang,
+        bilingual=(primary, secondary) if bilingual else None,
+    )
+    if bilingual:
+        head = (
+            f"请按 {spec.name} 的模式写这一帖的**双语**短文："
+            f"第一段用{CAPTION_LANGUAGES[primary]}，空一行后第二段用{CAPTION_LANGUAGES[secondary]}。"
+        )
+        if primary == secondary:
+            raise ValueError("双语的两段语言不能相同，请换一种语言。")
+    else:
+        head = f"请按 {spec.name} 的模式写这一帖的短文，正文语言：{CAPTION_LANGUAGES[lang]}。"
     prompt_parts = [
-        f"请按 {spec.name} 的模式写这一帖的短文。",
+        head,
         "",
         "本次选用的素材（这些是唯一的可用事实来源）：",
         _material_brief(materials),
@@ -488,14 +701,58 @@ def generate_caption(
         for tag in (str(item).strip() for item in raw_tags)
         if tag
     )
-    checks, warnings = validate_caption(spec, text, hashtags)
+    alt = str(parsed.get("text_alt") or "").strip() if bilingual else ""
+    warnings: list[str] = []
+    if bilingual and not alt:
+        # 模型可能把两段直接写进了 text：按空行拆一次，能拆开就用
+        parts = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+        if len(parts) >= 2 and _CJK_PATTERN.search(text) and _LATIN_PATTERN.search(text):
+            text = parts[0]
+            alt = "\n\n".join(parts[1:])
+        else:
+            warnings.append("模型没有单独返回第二语言正文（text_alt），本次只得到一段。")
+    if bilingual and alt:
+        published = f"{text}\n\n{alt}"
+        zh_part = text if primary == "zh" else (alt if secondary == "zh" else "")
+        if not zh_part:
+            # 两段都不含中文：模型会给一份独立的中文母版（校验缺失时统一提示）
+            zh_part = str(parsed.get("text_zh") or "").strip()
+        checks, more_warnings = validate_caption(
+            spec,
+            published,
+            hashtags,
+            zh_part,
+            languages=(primary, secondary),
+            segment_lengths=(text, alt),
+        )
+        warnings += list(more_warnings)
+        return CaptionResult(
+            platform=spec.key,
+            language=primary,
+            text=published,
+            hashtags=hashtags,
+            first_comment=str(parsed.get("first_comment") or "").strip(),
+            text_zh=zh_part,
+            text_alt=alt,
+            alt_language=secondary,
+            checks=checks,
+            warnings=tuple(warnings),
+        )
+    # 中文母版：所有平台都要（不只是 VK）。旧提示词会回 text_en，兜一下，
+    # 免得模型按旧字段名作答时母版整个丢失。
+    text_zh = str(parsed.get("text_zh") or parsed.get("text_en") or "").strip()
+    if lang == "zh" and not text_zh:
+        # 正文即中文母版，避免界面/导出里的"中文对照"空着
+        text_zh = text
+    checks, more_warnings = validate_caption(spec, text, hashtags, text_zh, language=lang)
+    warnings += list(more_warnings)
     return CaptionResult(
         platform=spec.key,
-        language=spec.language,
+        language=lang,
         text=text,
         hashtags=hashtags,
         first_comment=str(parsed.get("first_comment") or "").strip(),
-        text_en=str(parsed.get("text_en") or "").strip(),
+        text_zh=text_zh,
         checks=checks,
-        warnings=warnings,
+        warnings=tuple(warnings),
     )

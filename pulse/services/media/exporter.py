@@ -4,7 +4,7 @@
 
 1. 按**位次顺序**复制素材原图（``01_…``、``02_…``），视频也一并带上；
 2. 写一份 ``说明.txt``：每个位次要什么画面、实际用的是哪个文件；
-3. 有短文时写一份 ``文案.txt``：正文 + 标签 + 第一条评论 + 英语母版，复制即用。
+3. 有短文时写一份 ``文案.txt``：正文 + 标签 + 第一条评论 + 中文母版，复制即用。
 4. 回报**哪些素材真的进了包**（``ExportResult.used_asset_ids``）——调用方据此记冷却。
 
 第 4 条是"导出 = 这一帖进入发布"的落点：没复制成功的素材不算数，
@@ -210,8 +210,9 @@ def _caption_text(caption: dict[str, object]) -> str:
             "第一条评论（链接放这里）：",
             str(caption["first_comment"]),
         ]
-    if caption.get("text_en"):
-        lines += ["", "—— 英语母版（供复用与审校，不外发）——", str(caption["text_en"])]
+    if caption.get("text_zh") or caption.get("text_en"):
+        master = str(caption.get("text_zh") or caption.get("text_en") or "")
+        lines += ["", "—— 中文母版（供审校与复用，不外发）——", master]
     checks = caption.get("checks") or []
     if checks:
         lines += ["", "—— 发布前自查 ——"]

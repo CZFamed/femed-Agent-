@@ -17,8 +17,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pulse.services.media.config import BRAND_NAME
+from pulse.services.media.config import BRAND_NAME, LEGACY_LICENSE_STATUS
 from pulse.services.media.registry import MediaRegistry
+from pulse.services.media.review import normalize_keys
 
 SUMMARY_INDEX_NAME = "00_汇总索引.md"
 
@@ -130,6 +131,27 @@ class MediaAsset:
     is_legacy: bool
     brand: str = BRAND_NAME
 
+    # ---------- 来源与授权（版权可追溯） ----------
+    #: 入库时声明的来源：self_shot / customer_provided / licensed_stock / other；
+    #: 老素材（入库时还没有这套登记）为空字符串。
+    source_type: str = ""
+    #: 许可状态：owned / licensed / pending。老素材按 LEGACY_LICENSE_STATUS 处理。
+    license_status: str = LEGACY_LICENSE_STATUS
+    #: 描述文件里是否真的登记了许可状态（老素材为 False，控制台标"来源未登记"）
+    license_recorded: bool = False
+    #: 授权依据（谁授权、授权范围、凭证位置）
+    authorization: str = ""
+    #: 上传人
+    uploaded_by: str = ""
+    #: 拍摄时间（剥离 EXIF 前解析出来的，来自 EXIF DateTimeOriginal）
+    shooting_time: str = ""
+    #: 入库时是否已核对并剥离元数据
+    metadata_stripped: bool = False
+    #: 视觉识别给出的复核标记（face / third_party_mark / customer_doc），只提示不拦入库
+    review_flags: tuple[str, ...] = ()
+    #: 标记来源：vision / manual / none
+    review_source: str = ""
+
     @property
     def category(self) -> str:
         return f"{self.process}/{self.sub_process}" if self.sub_process else self.process
@@ -169,6 +191,7 @@ def load_catalog(
         folders = relative.parts[:-1]
         process = str(header.get("process") or (folders[0] if folders else ""))
         sub_process = str(header.get("sub_process") or (folders[1] if len(folders) > 1 else ""))
+        license_status = str(header.get("license_status") or "").strip()
         assets.append(
             MediaAsset(
                 asset_id=asset_id,
@@ -182,6 +205,16 @@ def load_catalog(
                 added_at=added_at,
                 is_legacy=added_at is None,
                 brand=brand,
+                source_type=str(header.get("source_type") or "").strip(),
+                license_status=license_status or LEGACY_LICENSE_STATUS,
+                license_recorded=bool(license_status),
+                authorization=str(header.get("authorization") or ""),
+                uploaded_by=str(header.get("uploaded_by") or ""),
+                shooting_time=str(header.get("shooting_time") or ""),
+                metadata_stripped=str(header.get("metadata_stripped") or "").lower()
+                == "true",
+                review_flags=normalize_keys(header.get("review_flags")),
+                review_source=str(header.get("review_source") or ""),
             )
         )
     return assets

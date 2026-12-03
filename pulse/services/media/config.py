@@ -30,6 +30,63 @@ REQUIRE_VISION_BEFORE_INGEST = True
 #: 视觉识别凭据（入库许可令牌）的有效期（秒）
 VISION_TICKET_TTL_SECONDS = 3600
 
+# ---------- 入库来源与授权（版权可追溯） ----------
+#: 入库时必须声明的素材来源。许可状态不再由调用方随便写死，而是**由来源推导**：
+#: 自拍 = 公司自己的图；客户提供 / 付费图库 = 有授权依据才许可；其他 = 待确认。
+#: 依据：需求 FR-5「外部素材须先人工授权登记才能入库」、报告 §8.1/§8.2。
+SOURCE_TYPE_SELF_SHOT = "self_shot"
+SOURCE_TYPE_CUSTOMER = "customer_provided"
+SOURCE_TYPE_STOCK = "licensed_stock"
+SOURCE_TYPE_OTHER = "other"
+
+SOURCE_TYPE_LABELS: dict[str, str] = {
+    SOURCE_TYPE_SELF_SHOT: "自己拍摄（公司自有）",
+    SOURCE_TYPE_CUSTOMER: "客户提供（已获授权）",
+    SOURCE_TYPE_STOCK: "付费图库（已购授权）",
+    SOURCE_TYPE_OTHER: "其他来源（授权待确认）",
+}
+
+#: 来源 → 许可状态（契约 MEDIA_LIBRARY §2 的三种取值）
+SOURCE_LICENSE_STATUS: dict[str, str] = {
+    SOURCE_TYPE_SELF_SHOT: "owned",
+    SOURCE_TYPE_CUSTOMER: "licensed",
+    SOURCE_TYPE_STOCK: "licensed",
+    SOURCE_TYPE_OTHER: "pending",
+}
+
+#: 除自拍以外，入库必须写明授权依据（谁授权、授权到哪一步、凭证在哪）
+SOURCE_TYPES_REQUIRING_AUTHORIZATION: frozenset[str] = frozenset(
+    {SOURCE_TYPE_CUSTOMER, SOURCE_TYPE_STOCK, SOURCE_TYPE_OTHER}
+)
+
+#: 老素材（入库时还没有来源登记）的许可状态。
+#: 既有图库是公司多年自建的实拍素材池（MEDIA_LIBRARY §1），历史约定按 owned 处理；
+#: 但它们的 `license_recorded=False`，控制台会标"来源未登记"，便于后续补登记。
+#: 不要把它当成"新图可以不填来源"的后门——新入库一律要求声明。
+LEGACY_LICENSE_STATUS = "owned"
+
+#: 入库时是否剥离图片/视频元数据（GPS、设备型号、序列号、软件信息）。
+#: 只删元数据段，不动像素，因此不违反"产品图只能实拍、不做修饰"。
+STRIP_METADATA_ON_INGEST = True
+
+
+def normalize_source_type(raw: str) -> str:
+    """校验并归一化来源声明；未知来源直接拒绝（不做"猜一个"的兜底）。"""
+    key = (raw or "").strip()
+    if key not in SOURCE_TYPE_LABELS:
+        allowed = " / ".join(sorted(SOURCE_TYPE_LABELS))
+        raise ValueError(f"未知的素材来源：{key or '（空）'}（可选：{allowed}）")
+    return key
+
+
+def license_status_for(source_type: str) -> str:
+    """来源声明 → 许可状态。"""
+    return SOURCE_LICENSE_STATUS[normalize_source_type(source_type)]
+
+
+def requires_authorization(source_type: str) -> bool:
+    return normalize_source_type(source_type) in SOURCE_TYPES_REQUIRING_AUTHORIZATION
+
 #: 单次召回的默认返回条数
 DEFAULT_TOP_K = 3
 

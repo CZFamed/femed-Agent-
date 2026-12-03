@@ -41,6 +41,14 @@ class RecallPick:
     is_new: bool
     category: str
     summary: str
+    #: 素材的许可状态（owned / licensed / pending）。召回时原样带给下游，
+    #: 发布链路据此判断能不能用；空字符串按 pending 处理（失败关闭）。
+    license_status: str = ""
+    #: 视觉识别给出的复核标记（face / third_party_mark / customer_doc），
+    #: 发布前审核据此拦截或提示；空表示这张图没有（或没识别过）标记。
+    review_flags: tuple[str, ...] = ()
+    #: 标记来源：vision / manual / none
+    review_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,21 +85,55 @@ class RecallPolicy:
         self.rng = rng or random.Random()
 
     # ---------- 冷却 ----------
-    def cooldown_remaining(self, asset: MediaAsset, *, now: datetime | None = None) -> timedelta:
-        """返回剩余冷却时长；未在冷却期返回 timedelta(0)。"""
+    def cooldown_remaining(
+        self,
+        asset: MediaAsset,
+        *,
+        now: datetime | None = None,
+        cooldown_days: int | None = None,
+    ) -> timedelta:
+        """返回剩余冷却时长；未在冷却期返回 timedelta(0)。
+
+        ``cooldown_days`` 用于按平台覆盖全局冷却天数（0 表示不冷却）。
+        """
         last_used = self.ledger.last_used_at(asset.asset_id, brand=self.config.brand)
+        return self.cooldown_left(last_used, now=now, cooldown_days=cooldown_days)
+
+    def cooldown_left(
+        self,
+        last_used: datetime | None,
+        *,
+        now: datetime | None = None,
+        cooldown_days: int | None = None,
+    ) -> timedelta:
+        """已知"上次使用时间"时算剩余冷却（清单页批量查库后逐张算，不再逐张查库）。"""
         if last_used is None:
+            return timedelta(0)
+        days = self.config.cooldown_days if cooldown_days is None else max(0, int(cooldown_days))
+        if days <= 0:
             return timedelta(0)
         reference = now or datetime.now(timezone.utc)
         elapsed = reference - last_used
-        cooldown = timedelta(days=self.config.cooldown_days)
+        cooldown = timedelta(days=days)
         return cooldown - elapsed if elapsed < cooldown else timedelta(0)
 
-    def is_cooling(self, asset: MediaAsset, *, now: datetime | None = None) -> bool:
-        return self.cooldown_remaining(asset, now=now) > timedelta(0)
+    def is_cooling(
+        self,
+        asset: MediaAsset,
+        *,
+        now: datetime | None = None,
+        cooldown_days: int | None = None,
+    ) -> bool:
+        return self.cooldown_remaining(asset, now=now, cooldown_days=cooldown_days) > timedelta(0)
 
     # ---------- 权重 ----------
-    def weight(self, candidate: MediaCandidate, *, now: datetime | None = None) -> float:
+    def weight(
+        self,
+        candidate: MediaCandidate,
+        *,
+        now: datetime | None = None,
+        freshness_boost: float | None = None,
+    ) -> float:
         """相似度 × 新图加权；既有图（老图）权重恒为相似度。"""
         asset = candidate.asset
         base = max(float(candidate.similarity), 0.0)
@@ -104,7 +146,8 @@ class RecallPolicy:
         window = timedelta(days=self.config.freshness_window_days)
         if window <= timedelta(0) or age >= window or age < timedelta(0):
             return base
-        return base * self.config.freshness_boost
+        boost = self.config.freshness_boost if freshness_boost is None else float(freshness_boost)
+        return base * max(0.1, boost)
 
     # ---------- 召回 ----------
     def recall(
@@ -114,20 +157,26 @@ class RecallPolicy:
         top_k: int | None = None,
         now: datetime | None = None,
         respect_cooldown: bool = True,
+        cooldown_days: int | None = None,
+        freshness_boost: float | None = None,
     ) -> list[RecallPick]:
         """过滤冷却中的素材后，做无放回加权随机采样。
 
         ``respect_cooldown=False`` 只在**兜底档**用：当所有候选都在冷却期、
         再不放行就一张图都出不来时，才由调用方显式让冷却让路，并把这件事标出来。
         正常召回一律保持 ``True``。
+
+        ``cooldown_days`` / ``freshness_boost`` 是平台级规则覆盖（见 recall_rules）。
         """
         limit = top_k or self.config.top_k
         reference = now or datetime.now(timezone.utc)
         scored: list[tuple[float, MediaCandidate, float]] = []
         for candidate in candidates:
-            if respect_cooldown and self.is_cooling(candidate.asset, now=reference):
+            if respect_cooldown and self.is_cooling(
+                candidate.asset, now=reference, cooldown_days=cooldown_days
+            ):
                 continue
-            weight = self.weight(candidate, now=reference)
+            weight = self.weight(candidate, now=reference, freshness_boost=freshness_boost)
             if weight <= 0.0:
                 continue
             # A-Res：权重越高，随机键越大
@@ -146,6 +195,9 @@ class RecallPolicy:
                     is_new=not asset.is_legacy,
                     category=asset.category,
                     summary=asset.summary,
+                    license_status=asset.license_status,
+                    review_flags=tuple(asset.review_flags),
+                    review_source=asset.review_source,
                 )
             )
         return picks

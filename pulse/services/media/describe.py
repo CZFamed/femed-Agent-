@@ -31,6 +31,7 @@ from pulse.services.media.categories import (
     CategoryCatalog,
     resolve_category,
 )
+from pulse.services.media.review import MODEL_FLAG_FIELDS, normalize_keys
 from pulse.services.media.psd import (
     DEFAULT_MAX_SIDE as PSD_MAX_SIDE,
     UnsupportedPsdError,
@@ -54,6 +55,11 @@ SYSTEM_PROMPT = (
     "看不见就写看不见。描述风格与既有素材库一致：先一句话概括，再补充细节与工艺阶段特征。"
     "只输出 JSON，字段为 summary（一句话摘要，40 字以内）、details（细节说明，120-260 字）、"
     "keywords（3-8 个中文关键词数组）。"
+    "另外三个布尔字段只判画面里有没有：has_third_party_mark（别家商标、铭牌、水印或他人图纸）、"
+    "has_customer_doc（客户文件：客户图纸、程序屏、订单标签、工装图纸）、"
+    "has_safety_issue（防护缺失：机床/砂轮/切割护罩打开、没戴护目镜或耳塞、"
+    "吊装物下方站人、没穿劳保鞋、电线裸露）。"
+    "看不清或不确定一律写 false，不要靠猜。"
 )
 
 #: 视频抽帧后的额外说明：让模型知道这几张图是"一段连续画面"，不是几张独立照片
@@ -124,6 +130,8 @@ class Description:
     process: str = ""
     sub_process: str = ""
     category_source: str = ""  # vision | keyword | manual | heuristic | none
+    #: 命中的复核标记键（third_party_mark / customer_doc / safety_issue），只提示不阻断入库
+    review_flags: tuple[str, ...] = field(default=())
 
 
 def find_unverified_claims(text: str) -> tuple[str, ...]:
@@ -465,8 +473,16 @@ def vision_model_supports_images(model: str) -> bool:
     return model.strip() not in TEXT_ONLY_MODELS
 
 
-#: 供应商声明的模型能力缓存（key: (base_url, model)）。None 表示查不到/不支持查询。
-_MODEL_MODALITIES_CACHE: dict[tuple[str, str], tuple[str, ...] | None] = {}
+#: 供应商声明的模型能力缓存（key: (base_url, model)）。
+#: 值为 ``(modalities, expires_at)``；查不到时只记 60 秒——2026-11-19 实测：启动时一次
+#: 临时网络故障把 None 缓存了整个进程，控制台从此一直说「模型不能识图」、上传被挡死。
+_MODEL_MODALITIES_CACHE: dict[tuple[str, str], tuple[tuple[str, ...] | None, float]] = {}
+
+#: 「查不到能力」结果的重试间隔（秒）。成功的查询结果永久缓存。
+MODALITIES_RETRY_SECONDS = 60.0
+
+#: 端点上"声明支持图片输入"的模型名单（key: base_url）。同样只对失败结果设 60 秒过期。
+_IMAGE_MODELS_CACHE: dict[str, tuple[tuple[str, ...] | None, float]] = {}
 
 
 def provider_model_modalities(
@@ -483,8 +499,12 @@ def provider_model_modalities(
     只看名字会把后者误判成"不能识图"，把整个素材库的上传挡死。
     """
     key = (config.base_url.rstrip("/"), config.model.strip().lower())
-    if key in _MODEL_MODALITIES_CACHE:
-        return _MODEL_MODALITIES_CACHE[key]
+    now = time.monotonic()
+    cached = _MODEL_MODALITIES_CACHE.get(key)
+    if cached is not None:
+        value, expires_at = cached
+        if value is not None or now < expires_at:
+            return value
 
     import httpx
 
@@ -512,8 +532,58 @@ def provider_model_modalities(
                 break
     except Exception:  # noqa: BLE001 - 能力查询是"尽力而为"，失败就退回本地名单
         modalities = None
-    _MODEL_MODALITIES_CACHE[key] = modalities
+    _MODEL_MODALITIES_CACHE[key] = (
+        modalities,
+        float("inf") if modalities is not None else time.monotonic() + MODALITIES_RETRY_SECONDS,
+    )
     return modalities
+
+
+def provider_image_models(
+    config: "VisionConfig", *, client: Any | None = None, timeout_s: float = 20.0
+) -> tuple[str, ...] | None:
+    """该端点声明可识图的模型名（失败返回 ``None``，用于把"网络失败"和"模型不支持"分开）。"""
+    base = config.base_url.rstrip("/")
+    now = time.monotonic()
+    cached = _IMAGE_MODELS_CACHE.get(base)
+    if cached is not None:
+        value, expires_at = cached
+        if value is not None or now < expires_at:
+            return value
+
+    import httpx
+
+    names: tuple[str, ...] | None = None
+    try:
+        headers = {
+            "Authorization": f"Bearer {config.api_key}",
+            "x-opencode-session": config.session or "pulse-media-library",
+        }
+        if client is not None:
+            response = client.get(f"{base}/models", headers=headers, timeout=timeout_s)
+        else:
+            response = httpx.get(f"{base}/models", headers=headers, timeout=timeout_s)
+        if response.status_code == 200:
+            entries = (response.json() or {}).get("data") or []
+            found: list[str] = []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                declared = item.get("input_modalities")
+                if isinstance(declared, list) and "image" in {
+                    str(value).strip().lower() for value in declared
+                }:
+                    name = str(item.get("id", "")).strip()
+                    if name:
+                        found.append(name)
+            names = tuple(found)
+    except Exception:  # noqa: BLE001 - 查询失败要如实说"查不到"，而不是"不支持"
+        names = None
+    _IMAGE_MODELS_CACHE[base] = (
+        names,
+        float("inf") if names is not None else time.monotonic() + MODALITIES_RETRY_SECONDS,
+    )
+    return names
 
 
 def model_supports_images(config: "VisionConfig", *, client: Any | None = None) -> bool:
@@ -533,6 +603,7 @@ def model_supports_images(config: "VisionConfig", *, client: Any | None = None) 
 def MODEL_MODALITIES_CACHE_CLEAR() -> None:
     """清空能力缓存（测试与"刚换了 Key/端点"时用）。"""
     _MODEL_MODALITIES_CACHE.clear()
+    _IMAGE_MODELS_CACHE.clear()
 
 
 def vision_config_from_env(root: Path | None = None) -> VisionConfig:
@@ -880,12 +951,20 @@ class VisionDescriber:
             # 模型没判断出来：保留调用方（页面下拉框/人工）已经选好的品类
             resolved_process, resolved_sub, category_source = process, sub_process, "manual"
 
+        # 复核标记：只认画面里看得见的三样东西；模型没给就当一个都没标
+        review_flags = normalize_keys(parsed)
+        flags_reported = any(field_name in parsed for field_name in MODEL_FLAG_FIELDS)
+
         suspicious = find_unverified_claims(f"{summary} {details}")
         warnings: list[str] = []
         if suspicious:
             warnings.append(
                 "描述里出现数字/规格类表述（" + "、".join(suspicious) + "）："
                 "若来自图中铭牌或标牌则可用，否则请删掉后再入库。"
+            )
+        if not flags_reported:
+            warnings.append(
+                "模型没返回复核标记（他人商标/客户文件/防护缺失）：入库前请人工看一眼画面。"
             )
         if self.catalog and category_source == "none":
             warnings.append("没能判断出品类，请在上方手动选择后再入库。")
@@ -898,6 +977,7 @@ class VisionDescriber:
             process=resolved_process,
             sub_process=resolved_sub,
             category_source=category_source,
+            review_flags=review_flags,
         )
 
 
@@ -979,18 +1059,26 @@ def probe_vision(config: VisionConfig, *, client: Any | None = None) -> dict[str
         }
     if not model_supports_images(config, client=client):
         modalities = provider_model_modalities(config, client=client)
-        detail = (
-            f"（供应商声明的输入模态：{'、'.join(modalities)}）"
-            if modalities is not None
-            else "（供应商未提供 input_modalities，按本地名单判断）"
-        )
+        image_models = provider_image_models(config, client=client)
+        if modalities is not None:
+            detail = f"（供应商声明的输入模态：{'、'.join(modalities)}）"
+        elif image_models is None:
+            detail = (
+                "（供应商能力查询失败，可能是网络或密钥临时问题；"
+                "60 秒后重试自检即可，本地名单把该模型判为纯文本）"
+            )
+        else:
+            detail = "（供应商未提供 input_modalities，按本地名单判断）"
+        if image_models:
+            advice = f"请改用该端点声明可识图的模型：{'、'.join(image_models[:3])}"
+        else:
+            advice = f"请改用 {RECOMMENDED_VISION_MODEL}（备选 {FALLBACK_VISION_MODEL}）"
         return {
             "ok": False,
             "stage": "model",
             "message": (
                 f"模型 {config.model} 不能识图{detail}；"
-                f"请改用 {RECOMMENDED_VISION_MODEL}（备选 {FALLBACK_VISION_MODEL}），"
-                "或改用支持图片输入的同名模型所在的服务端点。"
+                f"{advice}，或改用支持图片输入的同名模型所在的服务端点。"
             ),
             "model": config.model,
             "endpoint": config.endpoint,

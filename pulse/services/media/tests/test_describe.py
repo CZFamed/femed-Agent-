@@ -149,6 +149,77 @@ def test_vision_describer_rejects_empty_output() -> None:
         describer.describe(b"x", file_name="a.png", process="铸件", sub_process="阀体")
 
 
+def test_vision_describer_parses_review_flags() -> None:
+    """模型多吐三个布尔字段，就地把它们收成复核标记（只提示，不影响入库）。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "工人在机床旁查看刚下线的床身铸件",
+                                    "details": "画面右侧有员工侧脸，背景堆放着带外协厂铭牌的周转箱，砂轮护罩敞着。",
+                                    "keywords": ["机床床身", "工人"],
+                                    "has_safety_issue": True,
+                                    "has_third_party_mark": "true",
+                                    "has_customer_doc": False,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    describer = VisionDescriber(
+        VisionConfig(api_key="k", api_style="chat"), client=client
+    )
+
+    description = describer.describe(
+        _png(800, 600), file_name="IMG_2.png", process="铸件", sub_process="机床件"
+    )
+
+    assert description.review_flags == ("safety_issue", "third_party_mark")
+    assert not any("复核标记" in item for item in description.warnings)
+
+
+def test_vision_describer_warns_when_review_flags_are_absent() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"summary": "灰色铸件堆场", "details": "户外堆放。", "keywords": ["铸件"]},
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    describer = VisionDescriber(
+        VisionConfig(api_key="k", api_style="chat"), client=client
+    )
+
+    description = describer.describe(
+        _png(400, 300), file_name="IMG_3.png", process="铸件", sub_process="阀体"
+    )
+
+    assert description.review_flags == ()
+    assert any("复核标记" in item for item in description.warnings)
+
+
 def test_responses_style_payload_and_parsing() -> None:
     captured: dict[str, object] = {}
 
@@ -434,6 +505,84 @@ def test_model_modalities_result_is_cached() -> None:
     assert model_supports_images(config, client=client) is True
     assert model_supports_images(config, client=client) is True
     assert len(calls) == 1, "能力查询必须缓存，否则每张图都多打一次网络"
+
+
+def test_failed_modality_lookup_is_retried_after_short_ttl(monkeypatch) -> None:
+    """查不到能力时不能永久缓存：启动时一次网络抖动会把整个进程钉在"不能识图"。"""
+    from pulse.services.media import describe as describe_module
+
+    describe_module.MODEL_MODALITIES_CACHE_CLEAR()
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.ConnectError("network down")
+        return httpx.Response(
+            200, json={"data": [{"id": "deepseek-flash", "input_modalities": ["text", "image"]}]}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = VisionConfig(
+        base_url="https://example.test/v1", api_key="k", model="deepseek-flash"
+    )
+
+    assert model_supports_images(config, client=client) is False
+    assert model_supports_images(config, client=client) is False, "失败结果短期内仍缓存"
+    assert len(calls) == 1
+
+    # 模拟 60 秒后：把缓存过期时间调到过去，下一次查询应重试并成功
+    key = ("https://example.test/v1", "deepseek-flash")
+    describe_module._MODEL_MODALITIES_CACHE[key] = (None, 0.0)
+    assert model_supports_images(config, client=client) is True
+    assert len(calls) == 2
+
+
+def test_probe_recommends_models_this_endpoint_actually_declares() -> None:
+    """推荐语不能拍脑袋：端点没有的模型推荐了也没用（2026-11-25 用户实测踩坑）。"""
+    from pulse.services.media import describe as describe_module
+
+    describe_module.MODEL_MODALITIES_CACHE_CLEAR()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "qwen-vl-max", "input_modalities": ["text", "image"]},
+                        {"id": "deepseek-flash", "input_modalities": ["text"]},
+                    ]
+                },
+            )
+        return httpx.Response(500, json={"error": {"message": "不应走到这里"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = probe_vision(
+        VisionConfig(base_url="https://example.test/v1", api_key="k", model="deepseek-flash"),
+        client=client,
+    )
+    assert result["ok"] is False
+    assert "qwen-vl-max" in result["message"]
+    assert "deepseek-v4.1-flash" not in result["message"]
+
+
+def test_probe_says_network_failure_instead_of_text_only() -> None:
+    from pulse.services.media import describe as describe_module
+
+    describe_module.MODEL_MODALITIES_CACHE_CLEAR()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network down")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = probe_vision(
+        VisionConfig(base_url="https://example.test/v1", api_key="k", model="deepseek-flash"),
+        client=client,
+    )
+    assert result["ok"] is False
+    assert "查询失败" in result["message"]
+    assert "60 秒后重试" in result["message"]
 
 
 def test_probe_reports_provider_modalities_when_model_is_text_only() -> None:
@@ -826,3 +975,4 @@ def test_describe_gives_up_if_still_truncated() -> None:
 def test_default_output_budget_leaves_headroom() -> None:
     """实测输出最多 1429 token；上限要留出足够冗余。"""
     assert VisionConfig().max_output_tokens >= 4000
+

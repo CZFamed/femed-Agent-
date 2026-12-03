@@ -239,7 +239,7 @@ PLATFORM_PROFILES: tuple[PlatformProfile, ...] = (
         caption_length="500–1,500 字符（俄语）",
         contract_note=(
             "已转正式运营（P1）：契约 v1.1 已把 VK 加入 Platform 枚举。"
-            "注意两点：① 对外文案为俄语，由英语母版翻译派生；"
+            "注意两点：① 对外文案为俄语，由中文母版翻译派生；"
             "② 附带每季度制裁名单筛查等留痕义务（见 AGENTS.md §3.4）。"
         ),
         slots=(

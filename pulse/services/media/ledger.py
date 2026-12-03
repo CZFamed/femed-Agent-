@@ -79,6 +79,21 @@ class RecallLedger:
                 return False
         return True
 
+    def last_used_map(self, *, brand: str) -> dict[str, datetime]:
+        """一次查询取回该品牌下所有素材的最后使用时间（清单页 490 张图要逐张查会拖慢到 0.3 秒）。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT asset_id, MAX(used_at) AS last_used FROM media_usage"
+                " WHERE brand = ? GROUP BY asset_id",
+                (brand,),
+            ).fetchall()
+        result: dict[str, datetime] = {}
+        for row in rows:
+            stamp = _parse(row["last_used"])
+            if stamp is not None:
+                result[str(row["asset_id"])] = stamp
+        return result
+
     def last_used_at(self, asset_id: str, *, brand: str) -> datetime | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -131,3 +146,29 @@ class RecallLedger:
                 params,
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def forget(self, asset_id: str, *, brand: str) -> int:
+        """素材删除后清掉它的使用记录，避免冷却表留下孤儿行。"""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM media_usage WHERE asset_id = ? AND brand = ?",
+                (asset_id, brand),
+            )
+        return int(cursor.rowcount or 0)
+
+    def rename_asset(self, old_id: str, new_id: str, *, brand: str) -> int:
+        """素材换了品类时把冷却记录迁到新 asset_id 上。"""
+        with self._connect() as conn:
+            try:
+                cursor = conn.execute(
+                    "UPDATE media_usage SET asset_id = ? WHERE asset_id = ? AND brand = ?",
+                    (new_id, old_id, brand),
+                )
+            except sqlite3.IntegrityError:
+                # 新 ID 上已有同样的 (事件, 内容) 记录时不能重复：直接丢掉旧行即可
+                conn.execute(
+                    "DELETE FROM media_usage WHERE asset_id = ? AND brand = ?",
+                    (old_id, brand),
+                )
+                return 0
+        return int(cursor.rowcount or 0)
