@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 import zlib
 
-from pulse.services.media.metadata import _read_tiff, strip_metadata
+from pulse.services.media.metadata import _minimal_tiff, _read_tiff, strip_metadata
 
 # ---------- 合成带个人信息的素材 ----------
 
@@ -276,3 +276,104 @@ def test_unknown_or_broken_formats_never_block_the_caller() -> None:
         stripped, report = strip_metadata(name, payload)
         assert stripped == payload
         assert report.note
+
+
+# ---------- P3：扩展 XMP 与方向保留 ----------
+
+
+def _jpeg_with_extended_xmp() -> bytes:
+    """普通 EXIF + 扩展 XMP（xmp/extension/，常带 GPS）的 JPEG。"""
+    exif_body = b"Exif\x00\x00" + _tiff_with_personal_data(orientation=1, with_gps=False)
+    app0 = (
+        b"\xff\xe0"
+        + struct.pack(">H", 16)
+        + b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00"
+    )
+    app1 = b"\xff\xe1" + struct.pack(">H", len(exif_body) + 2) + exif_body
+    xmp_payload = (
+        b"http://ns.adobe.com/xmp/extension/\x00"
+        + b"<x:xmpmeta><exif:GPSLatitude>39,54N</exif:GPSLatitude></x:xmpmeta>"
+    )
+    xmp = b"\xff\xe1" + struct.pack(">H", len(xmp_payload) + 2) + xmp_payload
+    sos = b"\xff\xda" + struct.pack(">H", 8) + b"\x01\x01\x00\x00\x3f\x00"
+    return b"\xff\xd8" + app0 + app1 + xmp + sos + b"\x12\x34" + b"\xff\xd9"
+
+
+def test_extended_xmp_is_removed_and_flagged_as_possible_gps() -> None:
+    stripped, report = strip_metadata("IMG_0004.jpg", _jpeg_with_extended_xmp())
+
+    assert report.stripped is True
+    assert "XMP" in report.removed
+    assert report.gps is True  # 扩展 XMP 里带 GPS，整段删除后按"曾含 GPS"登记
+    assert b"ns.adobe.com/xmp" not in stripped
+    assert b"GPSLatitude" not in stripped
+    # 方向是 1（不需要方向段），不会额外插入 APP1
+    assert b"ns.adobe.com/xap" not in stripped
+
+
+def _png_with_orientation(orientation: int) -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    exif = _png_chunk(b"eXIf", _minimal_tiff(orientation))
+    text = _png_chunk(b"tEXt", b"Author\x00someone@example.com")
+    idat = _png_chunk(b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
+    iend = _png_chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + ihdr + exif + text + idat + iend
+
+
+def _png_chunks(payload: bytes) -> list[tuple[bytes, bytes]]:
+    chunks: list[tuple[bytes, bytes]] = []
+    pos = 8
+    while pos + 8 <= len(payload):
+        (length,) = struct.unpack(">I", payload[pos : pos + 4])
+        ctype = payload[pos + 4 : pos + 8]
+        data = payload[pos + 8 : pos + 8 + length]
+        chunks.append((ctype, data))
+        pos += 12 + length
+    return chunks
+
+
+def test_png_keeps_orientation_but_drops_other_exif() -> None:
+    stripped, report = strip_metadata("vertical.png", _png_with_orientation(6))
+
+    assert report.stripped is True
+    assert "EXIF" in report.removed
+    assert "PNG 文本" in report.removed
+    assert b"someone@example.com" not in stripped
+    assert report.note and "方向标记已保留" in report.note
+
+    chunks = dict(_png_chunks(stripped))
+    assert b"eXIf" in chunks
+    assert _read_tiff(chunks[b"eXIf"])["orientation"] == 6
+    # 其余文本块确实删了；文件结构仍然完整
+    assert b"tEXt" not in chunks
+    assert list(chunks)[0] == b"IHDR" and list(chunks)[-1] == b"IEND"
+
+
+def _webp_chunk(fourcc: bytes, data: bytes) -> bytes:
+    padding = b"\x00" if len(data) & 1 else b""
+    return fourcc + struct.pack("<I", len(data)) + data + padding
+
+
+def _webp_with_orientation(orientation: int) -> bytes:
+    vp8x = _webp_chunk(b"VP8X", bytes([0x08, 0x00, 0x00, 0x00]) + b"\x00" * 6)
+    exif = _webp_chunk(b"EXIF", _minimal_tiff(orientation))
+    xmp = _webp_chunk(b"XMP ", b"<x:xmpmeta>GPSLatitude</x:xmpmeta>")
+    body = vp8x + exif + xmp
+    return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
+
+
+def test_webp_keeps_orientation_but_drops_xmp() -> None:
+    stripped, report = strip_metadata("vertical.webp", _webp_with_orientation(8))
+
+    assert report.stripped is True
+    assert "XMP" in report.removed
+    assert b"GPSLatitude" not in stripped
+    assert report.note and "方向标记已保留" in report.note
+
+    (riff_size,) = struct.unpack("<I", stripped[4:8])
+    assert riff_size == len(stripped) - 8
+    vp8x_at = stripped.index(b"VP8X") + 8
+    assert stripped[vp8x_at] & 0x08  # EXIF 标志位重新置上
+    exif_at = stripped.index(b"EXIF")
+    (exif_size,) = struct.unpack("<I", stripped[exif_at + 4 : exif_at + 8])
+    assert _read_tiff(stripped[exif_at + 8 : exif_at + 8 + exif_size])["orientation"] == 8

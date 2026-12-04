@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.client
 import json
 import os
 import socket
@@ -264,7 +265,17 @@ def _browser_processes() -> list[tuple[str, int]]:
 
 
 CONSOLE_WINDOW_MARK = "Pulse 素材库控制台"
+#: 多标签页窗口的标题特征
 BROWSER_WINDOW_MARKS = ("和另外", " - 用户配置")
+#: 单标签页 / 单窗口时，标题以浏览器名结尾
+BROWSER_TITLE_MARKS = (
+    " - Microsoft Edge",
+    " - Google Chrome",
+    " - Brave",
+    " - Mozilla Firefox",
+    " - Opera",
+    " - Chromium",
+)
 
 
 def _visible_window_titles() -> list[tuple[int, str]]:
@@ -298,7 +309,12 @@ def _visible_window_titles() -> list[tuple[int, str]]:
 
 
 def _focus_window(handle: int) -> bool:
-    """把窗口恢复并切到前台；成功返回 True。"""
+    """把窗口恢复并切到前台；成功返回 True。
+
+    Windows 会拒绝"非前台进程"抢前台：``SetForegroundWindow`` 此时返回 0。
+    以前这里不看返回值、永远 `return True`，窗口实际没动，用户却看到"已切到前台"。
+    现在用 ``GetForegroundWindow`` 复核，失败再退回 ``BringWindowToTop``。
+    """
     if not handle:
         return False
     try:
@@ -307,10 +323,18 @@ def _focus_window(handle: int) -> bool:
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
         user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
         user32.ShowWindow(handle, 9)  # SW_RESTORE：从最小化恢复
-        user32.SetForegroundWindow(handle)
-        return True
+        if user32.SetForegroundWindow(handle):
+            return True
+        user32.BringWindowToTop(handle)
+        return int(user32.GetForegroundWindow() or 0) == int(handle)
     except Exception:  # pragma: no cover - 老系统 / 受限环境
         return False
 
@@ -324,11 +348,16 @@ def _console_window_handle() -> int | None:
 
 
 def _browser_window_handle() -> int | None:
-    """主浏览器窗口：标题形如「… 和另外 12 个页面 - 用户配置 1 - Microsoft Edge」。"""
+    """主浏览器窗口：标题形如「… 和另外 12 个页面 - 用户配置 1 - Microsoft Edge」。
+
+    不能只认 Edge/Firefox：Chrome、Brave、Opera 的窗口标题同样带
+    "和另外 N 个页面" / " - 用户配置"，以前把它们的窗口直接过滤掉，
+    结果"切到浏览器前台"对 Chrome/Brave 永远失败。
+    """
     for handle, title in _visible_window_titles():
-        if "Edge" not in title and "Firefox" not in title:
-            continue
         if any(mark in title for mark in BROWSER_WINDOW_MARKS):
+            return handle
+        if any(mark in title for mark in BROWSER_TITLE_MARKS):
             return handle
     return None
 
@@ -609,10 +638,16 @@ def probe_running_console(
         return None
     try:
         with urllib.request.urlopen(
-            f"http://{host}:{port}/api/state", timeout=timeout
+            f"{build_url(host, port)}api/state", timeout=timeout
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except (
+        urllib.error.URLError,
+        OSError,
+        ValueError,
+        TimeoutError,
+        http.client.HTTPException,
+    ):
         return None
     if not isinstance(payload, dict) or "capacity" not in payload or "brand" not in payload:
         return None
@@ -655,8 +690,20 @@ def plan_start(
     )
 
 
+def _host_for_url(host: str) -> str:
+    """URL 里的主机写法：IPv6 字面量必须加方括号。
+
+    ``--host ::1`` 直接拼会得到 ``http://::1:8765/``——这不是合法 URL，
+    浏览器与 urllib 都会拒绝。
+    """
+    text = str(host or "").strip()
+    if ":" in text and not text.startswith("["):
+        return f"[{text}]"
+    return text
+
+
 def build_url(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
-    return f"http://{host}:{port}/"
+    return f"http://{_host_for_url(host)}:{port}/"
 
 
 def build_app(paths: ConsolePaths) -> MediaConsoleApp:
@@ -669,11 +716,31 @@ def build_app(paths: ConsolePaths) -> MediaConsoleApp:
 
 
 def _open_server(app: MediaConsoleApp, host: str, port: int):
-    """创建服务；端口竞争时退回系统分配，保证老板双击一定能起来。"""
+    """创建服务；端口被抢时自动换空闲端口，保证老板双击一定能起来。
+
+    ``ThreadingHTTPServer`` 默认开启 ``allow_reuse_address``，Windows 上两个进程
+    可以同时 bind 8765（请求命中哪个全看运气）。所以在 bind 前先用 ``pick_port``
+    做一次 connect 探测——它连不上才 bind，把"另一个进程刚起来"的竞态也挡掉。
+    """
+    if port > 0:
+        port = pick_port(port, host)
     try:
         return create_server(app, host=host, port=port)
     except OSError:
         return create_server(app, host=host, port=0)
+
+
+def _host_looks_valid(host: str, port: int) -> bool:
+    """粗校验 ``--host``：能解析成可用地址才算数。
+
+    非法主机名以前会一路走到 ``create_server`` 才抛 ValueError，堆栈直接糊在
+    黑窗口里；提前校验后给中文提示并返回 2。
+    """
+    try:
+        socket.getaddrinfo(str(host or ""), int(port), type=socket.SOCK_STREAM)
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return True
 
 
 def _ps_literal(value: object) -> str:
@@ -823,6 +890,10 @@ def run(
         for item in paths.missing:
             print(f"  · {item}")
         print("请确认拷贝的是完整文件夹（应包含 RAG知识库 及其上一层的 菲美得产品图片）。")
+        return 2
+    if not _host_looks_valid(host, port):
+        print(f"启动失败：--host {host!r} 不是可用的本机地址（常见写法：127.0.0.1 或 ::1）。")
+        _log_line(f"invalid host={host!r}")
         return 2
 
     reuse, start_port, message = plan_start(host, port)

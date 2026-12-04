@@ -382,12 +382,16 @@ class MediaIngestor:
         body = details or "本图为新入库实拍素材，尚未补充细节说明。"
         # 溯源字段必须落盘：图发出去被问"哪来的、谁授权的"，答案要在这份描述里，
         # 而不是在某个人脑子里（报告 §8.1）。
-        provenance = (
-            f'source_type: "{_one_line(source_type)}"\n'
-            f'license_status: "{_one_line(license_status)}"\n'
-            f'authorization: "{_one_line(authorization)}"\n'
-            f'uploaded_by: "{_one_line(uploaded_by)}"\n'
-        )
+        provenance = f'source_type: "{_one_line(source_type)}"\n'
+        # 许可状态 / 授权依据 / 上传人只有确实登记过才写回。老素材本来没有这几行，
+        # 若编辑一次摘要就补上 `license_status: "owned"`，等于把"来源未核实"洗成
+        # "自有素材"——而这恰恰是事后追溯最需要区分的两种状态。
+        if license_status:
+            provenance += f'license_status: "{_one_line(license_status)}"\n'
+        if authorization:
+            provenance += f'authorization: "{_one_line(authorization)}"\n'
+        if uploaded_by:
+            provenance += f'uploaded_by: "{_one_line(uploaded_by)}"\n'
         if shooting_time:
             provenance += f'shooting_time: "{_one_line(shooting_time)}"\n'
         provenance += f"metadata_stripped: {'true' if metadata_stripped else 'false'}\n"
@@ -429,7 +433,8 @@ class MediaIngestor:
                 continue
             header, body = parse_front_matter(path.read_text(encoding="utf-8"))
             source_file = str(header.get("source_file") or path.stem)
-            if source_file.lower().endswith((".mp4", ".mov", ".avi")):
+            suffix = Path(source_file).suffix.lower()
+            if suffix in ALLOWED_VIDEO_SUFFIXES:
                 videos += 1
             else:
                 images += 1
@@ -452,7 +457,7 @@ class MediaIngestor:
             f"# {category} 图片描述汇总索引",
             "",
             f"本目录存放“{category}”下全部 {len(rows)} 个媒体文件的 RAG 文字描述"
-            f"（图片 {images} 张、视频 {videos} 个）。视频文件的描述以 `<文件名>.mp4.md` 命名。"
+            f"（图片 {images} 张、视频 {videos} 个）。视频文件的描述以 `<文件名带扩展>.md` 命名（如 `1.mp4.md`）。"
             "内容概览如下：",
             "",
             "| 序号 | 源文件 | 描述文件 | 内容概要 |",
@@ -541,7 +546,7 @@ class MediaIngestor:
             is_legacy=asset.is_legacy,
             brand=self.brand,
             source_type=provenance["source_type"],
-            license_status=provenance["license_status"],
+            license_status=provenance["license_status"] or LEGACY_LICENSE_STATUS,
             license_recorded=asset.license_recorded or bool(header.get("license_status")),
             authorization=provenance["authorization"],
             uploaded_by=provenance["uploaded_by"],
@@ -637,7 +642,7 @@ class MediaIngestor:
             is_legacy=asset.is_legacy,
             brand=self.brand,
             source_type=provenance["source_type"],
-            license_status=provenance["license_status"],
+            license_status=provenance["license_status"] or LEGACY_LICENSE_STATUS,
             license_recorded=asset.license_recorded or bool(header.get("license_status")),
             authorization=provenance["authorization"],
             uploaded_by=provenance["uploaded_by"],
@@ -756,11 +761,13 @@ def _provenance(header: dict[str, Any], asset: MediaAsset) -> dict[str, Any]:
 
     编辑面板每次保存都是整份重写描述；如果不把溯源字段读回来再写回去，
     改一次摘要就会把"谁授权、谁上传的"洗掉——那正是事后追溯最需要的那一行。
-    头部缺字段时回退到素材对象，再回退到老库默认值（老素材按 owned）。
+    头部缺字段时回退到素材对象——**但只在该素材确实登记过时**。老素材（没有
+    `license_status` 字段）保持"未登记"，不拿 `LEGACY_LICENSE_STATUS` 冒充登记过。
     """
-    license_status = str(
-        header.get("license_status") or asset.license_status or LEGACY_LICENSE_STATUS
-    )
+    recorded = bool(str(header.get("license_status") or "").strip()) or asset.license_recorded
+    license_status = str(header.get("license_status") or "").strip()
+    if not license_status and recorded:
+        license_status = asset.license_status
     stripped = str(header.get("metadata_stripped") or "").strip().lower() == "true"
     return {
         "source_type": str(header.get("source_type") or asset.source_type),

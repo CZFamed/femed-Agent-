@@ -536,3 +536,104 @@ def test_ancestor_levels_lists_current_process() -> None:
     assert rows
     assert rows[0].startswith(f"{os.getpid()}:")
 
+
+# ---------- P3：IPv6 / 浏览器窗口 / 起服务顺序 / 非法 host ----------
+
+
+def test_build_url_brackets_ipv6_host() -> None:
+    assert build_url("::1", 8765) == "http://[::1]:8765/"
+    assert build_url("127.0.0.1", 8765) == "http://127.0.0.1:8765/"
+
+
+def test_focus_window_rejects_empty_handle() -> None:
+    assert launcher._focus_window(0) is False
+
+
+def test_browser_window_handle_recognizes_single_tab_chrome(monkeypatch) -> None:
+    monkeypatch.setattr(
+        launcher,
+        "_visible_window_titles",
+        lambda: [(101, "Pulse 素材库控制台 - Google Chrome")],
+    )
+    assert launcher._browser_window_handle() == 101
+
+
+def test_browser_window_handle_recognizes_single_tab_brave(monkeypatch) -> None:
+    monkeypatch.setattr(
+        launcher,
+        "_visible_window_titles",
+        lambda: [(303, "Pulse 素材库控制台 - Brave")],
+    )
+    assert launcher._browser_window_handle() == 303
+
+
+def test_browser_window_handle_ignores_non_browser_windows(monkeypatch) -> None:
+    monkeypatch.setattr(
+        launcher,
+        "_visible_window_titles",
+        lambda: [(1, "记事本"), (2, "cmd.exe")],
+    )
+    assert launcher._browser_window_handle() is None
+
+
+def test_open_server_picks_free_port_before_binding(monkeypatch) -> None:
+    picked: list[tuple[int, str]] = []
+    calls: list[tuple[str, int]] = []
+
+    def fake_pick(port: int, host: str) -> int:
+        picked.append((port, host))
+        return 54321
+
+    def fake_create(app, *, host: str, port: int):
+        calls.append((host, port))
+        return "server"
+
+    monkeypatch.setattr(launcher, "pick_port", fake_pick)
+    monkeypatch.setattr(launcher, "create_server", fake_create)
+
+    assert launcher._open_server(object(), "127.0.0.1", 8765) == "server"
+    assert picked == [(8765, "127.0.0.1")]
+    assert calls == [("127.0.0.1", 54321)]
+
+
+def test_open_server_lets_the_system_choose_when_port_is_zero(monkeypatch) -> None:
+    def fake_pick(port: int, host: str) -> int:  # pragma: no cover - 不该被调用
+        raise AssertionError("port=0 时不应先探测端口")
+
+    calls: list[int] = []
+
+    def fake_create(app, *, host: str, port: int):
+        calls.append(port)
+        return "s"
+
+    monkeypatch.setattr(launcher, "pick_port", fake_pick)
+    monkeypatch.setattr(launcher, "create_server", fake_create)
+
+    assert launcher._open_server(object(), "127.0.0.1", 0) == "s"
+    assert calls == [0]
+
+
+def test_run_rejects_unresolvable_host(tmp_path, capsys) -> None:
+    root = _prepare_root(tmp_path)
+    code = run(host="bad host!", port=8765, open_browser=False, root=root)
+    assert code == 2
+    assert "不是可用的本机地址" in capsys.readouterr().out
+
+
+def test_probe_running_console_survives_a_broken_status_line() -> None:
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def serve() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 NOPE\r\n\r\n")
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        assert probe_running_console("127.0.0.1", port, timeout=2) is None
+        worker.join(timeout=2)
+

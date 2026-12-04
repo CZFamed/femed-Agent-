@@ -669,3 +669,62 @@ def test_metadata_note_is_kept_when_stripping_fails(tmp_path) -> None:
     catalog = load_catalog(tmp_path / "RAG知识库" / "图片描述", ingestor.registry)
     assert catalog[0].metadata_note == asset.metadata_note
 
+
+# ---------- P3：索引计数与老素材溯源 ----------
+
+
+def test_rebuild_index_counts_mkv_and_webm_as_videos(tmp_path) -> None:
+    """`.mkv/.webm` 也是视频，不能按旧的 ".mp4/.mov/.avi" 白名单计成图片。"""
+    ingestor = make_ingestor(tmp_path)
+    folder = tmp_path / "RAG知识库" / "图片描述" / "生产流程" / "发泡"
+    folder.mkdir(parents=True)
+    for name in ("clip.mkv", "clip.webm"):
+        (folder / f"{name}.md").write_text(
+            "---\n"
+            f'source_file: "{name}"\n'
+            'process: "生产流程"\n'
+            'sub_process: "发泡"\n'
+            'content_type: "视频描述"\n'
+            "---\n\n"
+            f"# {name} 视频描述\n\n"
+            "## 浇注画面\n",
+            encoding="utf-8",
+        )
+
+    ingestor.rebuild_index(folder, process="生产流程", sub_process="发泡")
+
+    text = (folder / "00_汇总索引.md").read_text(encoding="utf-8")
+    assert "图片 0 张、视频 2 个" in text
+
+
+def test_editing_legacy_asset_does_not_materialize_owned_license(tmp_path) -> None:
+    """编辑没有 license_status 的老描述，不能把它洗成"自有素材已登记"。"""
+    ingestor = make_ingestor(tmp_path)
+    rag_root = tmp_path / "RAG知识库" / "图片描述"
+    folder = rag_root / "加工件" / "机床件"
+    folder.mkdir(parents=True)
+    (folder / "IMG_OLD.md").write_text(
+        "---\n"
+        'source_file: "IMG_OLD.jpg"\n'
+        'source_path: "D:/菲美得/菲美得产品图片/加工件/机床件/IMG_OLD.jpg"\n'
+        'process: "加工件"\n'
+        'sub_process: "机床件"\n'
+        'content_type: "图片描述"\n'
+        "---\n\n"
+        "# IMG_OLD.jpg 图片描述\n\n"
+        "## 老素材\n",
+        encoding="utf-8",
+    )
+    legacy = load_catalog(rag_root, ingestor.registry)[0]
+    assert legacy.license_recorded is False
+
+    updated = ingestor.update_description(legacy, summary="改过的摘要")
+
+    text = Path(updated.description_path).read_text(encoding="utf-8")
+    assert "license_status" not in text
+    assert "authorization" not in text
+    assert "uploaded_by" not in text
+    assert updated.license_recorded is False
+    assert updated.license_status == legacy.license_status  # 内存里仍按老库默认值可发布
+    assert load_catalog(rag_root, ingestor.registry)[0].license_recorded is False
+

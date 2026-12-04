@@ -1,3 +1,24 @@
+## [1.23.35] — 2026-12-05
+
+### 问题
+- 控制台启动器：`pick_port()` 写了却从未被调用，而 `ThreadingHTTPServer` 默认 `allow_reuse_address`，Windows 上第二个实例可以和第一个同时监听 8765，页面命中哪个全看运气（P3-LAUNCH-1）。
+- "切回已打开的浏览器"只认 Edge/Firefox 标题，Chrome/Brave 永远切不到前台；`SetForegroundWindow` 的返回值被丢弃，失败也当成功（P3-LAUNCH-2）。
+- `--host ::1` 拼出 `http://::1:8765/` 这种非法 URL；非法 `--host` 一路走到 `create_server` 才抛 `ValueError`，堆栈直接糊在启动窗口里；探活没捕 `http.client.HTTPException`，坏状态行会冒泡（P3-LAUNCH-3）。
+- 媒体元数据：PNG/WebP 剥元数据时把方向标记（eXIf/EXIF）一起删了，手机竖拍图会横竖颠倒；扩展 XMP（`xmp/extension/`，常带 GPS）没被删除，却报告"已剥离"（P3-META-1）。
+- `00_` 开头的真实素材描述被当成汇总索引跳过，素材在控制台里"隐形"；`.mkv/.webm` 在索引统计里被计成图片（P3-META-2）。
+- 编辑一条没有 `license_status` 的老素材，会把它洗成"自有素材已登记"（`LEGACY_LICENSE_STATUS="owned"` 被写进头部），来源未登记的标记随之消失（P3-META-3）。
+
+### 改动
+- `pulse/console/launcher.py`：`_open_server` 在 bind 前调用 `pick_port()`；`_focus_window` 以 `SetForegroundWindow` 返回值与 `GetForegroundWindow()` 判定成功，失败时 `BringWindowToTop` 兜底；浏览器窗口匹配除"和另外/用户配置"外也认 `BROWSER_TITLE_MARKS`（单标签页的 Chrome/Brave）；`build_url`/探活对 IPv6 加方括号；探活补捕 `http.client.HTTPException`；`run()` 在启动前校验 `--host`，非法时给中文提示并返回 2。
+- `pulse/services/media/metadata.py`：JPEG 同时识别 `xap/` 与 `xmp/` 两类 XMP（扩展 XMP 里的 GPS 计入告警）；PNG/WebP 删除 eXIf/EXIF 后重新写入只含 Orientation 的最小 TIFF（PNG 插在 IHDR 之后，WebP 插在 VP8X 之后并置回 0x08 标记）。
+- `pulse/services/media/catalog.py`：先解析头部，只有"没有 `source_file` 的 `00_` 文件"才当汇总索引跳过。
+- `pulse/services/media/ingest.py`：索引统计按 `ALLOWED_VIDEO_SUFFIXES` 判视频；`_provenance` 只在头部已登记（或登记表确认）时返回许可状态，`_render_description` 的 `license_status`/`authorization`/`uploaded_by` 非空才写；编辑/移动老素材不再伪造登记。
+- 新增 15 项回归测试：`test_metadata.py` 3 项、`test_ingest.py` 2 项、`test_catalog.py` 1 项、`test_launcher.py` 9 项。
+
+### 验证
+- 全仓 **1056 项全绿、0 xfail**（1.23.34 为 1041）；媒体域 270 项、控制台域 196 项。
+
+---
 ## [1.23.34] — 2026-12-04
 
 ### 问题

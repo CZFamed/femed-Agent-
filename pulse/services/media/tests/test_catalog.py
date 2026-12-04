@@ -78,3 +78,24 @@ def test_registered_image_becomes_new(tmp_path) -> None:
 
 def test_missing_root_returns_empty(tmp_path) -> None:
     assert load_catalog(tmp_path / "not-exists") == []
+
+
+def test_zero_prefixed_asset_is_not_mistaken_for_an_index(tmp_path) -> None:
+    """真实素材的描述也可能以 00_ 开头；只有"没有 source_file 的 00_ 文件"才是索引。"""
+    folder = tmp_path / "加工件" / "机床件"
+    folder.mkdir(parents=True)
+    asset_doc = SAMPLE.replace('source_file: "IMG_0001.jpg"', 'source_file: "00_阀体.jpg"')
+    (folder / "00_阀体.md").write_text(asset_doc, encoding="utf-8")
+    (folder / "00_汇总索引.md").write_text(
+        "---\n"
+        'process: "加工件"\n'
+        'sub_process: "机床件"\n'
+        'content_type: "汇总索引"\n'
+        "total_files: 1\n"
+        "---\n\n# 汇总索引\n",
+        encoding="utf-8",
+    )
+
+    assets = load_catalog(tmp_path)
+
+    assert [item.file_name for item in assets] == ["00_阀体.jpg"]

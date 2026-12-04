@@ -19,6 +19,7 @@ from __future__ import annotations
 import struct
 import subprocess
 import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,7 +29,12 @@ PSD_SUFFIXES: frozenset[str] = frozenset({".psd", ".psb"})
 
 #: JPEG 里承载 EXIF / XMP 的 APP1 段标识
 _JPEG_EXIF_HEADERS: tuple[bytes, ...] = (b"Exif\x00\x00", b"exif\x00\x00")
-_JPEG_XMP_PREFIX = b"http://ns.adobe.com/xap/"
+#: 普通 XMP 用 xap/ 命名空间，扩展 XMP（大块元数据）用 xmp/extension/——
+#: 后者同样可能带 GPS/设备信息，只删前者会把"扩展 XMP"留在图里。
+_JPEG_XMP_PREFIXES: tuple[bytes, ...] = (
+    b"http://ns.adobe.com/xap/",
+    b"http://ns.adobe.com/xmp/",
+)
 _JPEG_IPTC_PREFIX = b"Photoshop 3.0\x00"
 
 #: 单个 TIFF 字段类型占用的字节数
@@ -150,13 +156,19 @@ def _strip_jpeg(payload: bytes) -> tuple[bytes, MetadataReport]:
         if marker == 0xE1 and body[:6] in _JPEG_EXIF_HEADERS:
             removed.append("EXIF")
             try:
-                info = _read_tiff(body[6:]) or info
+                # 合并而不是覆盖：XMP 段（可能先出现）里解析出的 gps 标记要保留
+                info = {**info, **(_read_tiff(body[6:]) or {})}
             except (IndexError, struct.error, ValueError) as exc:
                 note = f"EXIF 结构无法解析，已整体删除（方向信息未保留）：{exc}"
             if insert_at is None:
                 insert_at = len(out)
-        elif marker == 0xE1 and body.startswith(_JPEG_XMP_PREFIX):
+        elif marker == 0xE1 and any(
+            body.startswith(prefix) for prefix in _JPEG_XMP_PREFIXES
+        ):
             removed.append("XMP")
+            # 扩展 XMP 常带 GPS / 设备信息；整段删除后按"可能含 GPS"保守登记
+            if b"GPS" in body:
+                info["gps"] = True
         elif marker == 0xED and body.startswith(_JPEG_IPTC_PREFIX):
             removed.append("IPTC/Photoshop")
         elif marker == 0xFE:  # COM 注释里经常带设备/作者信息
@@ -264,15 +276,34 @@ def _read_tiff(tiff: bytes) -> dict[str, object]:
     return result
 
 
-def _minimal_exif_app1(orientation: int) -> bytes:
-    """只含方向标签的最小 EXIF 段（小端 TIFF，IFD0 一条记录）。"""
+def _minimal_tiff(orientation: int) -> bytes:
+    """只含方向标签的最小 TIFF 结构（小端 TIFF，IFD0 一条记录）。
+
+    JPEG 的 EXIF APP1、PNG 的 eXIf 块、WebP 的 EXIF 块承载的都是这段 TIFF，
+    只是外层包装不同，所以抽出来共用。
+    """
     tiff = bytearray()
     tiff += b"II*\x00" + struct.pack("<I", 8)  # TIFF 头，IFD0 从第 8 字节开始
     tiff += struct.pack("<H", 1)  # 一条记录
     tiff += struct.pack("<HHI", 0x0112, 3, 1) + struct.pack("<HH", orientation, 0)
     tiff += struct.pack("<I", 0)  # 没有下一个 IFD
-    body = b"Exif\x00\x00" + bytes(tiff)
+    return bytes(tiff)
+
+
+def _minimal_exif_app1(orientation: int) -> bytes:
+    """只含方向标签的最小 EXIF 段（JPEG APP1 包装）。"""
+    body = b"Exif\x00\x00" + _minimal_tiff(orientation)
     return b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """按 PNG 规范拼一个块：长度 + 类型 + 数据 + CRC32（类型与数据）。"""
+    return (
+        struct.pack(">I", len(data))
+        + chunk_type
+        + data
+        + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
+    )
 
 
 # ---------- PNG ----------
@@ -290,6 +321,8 @@ def _strip_png(payload: bytes) -> tuple[bytes, MetadataReport]:
     }
     out = bytearray(payload[:8])
     removed: list[str] = []
+    orientation: int | None = None
+    insert_at: int | None = None
     pos = 8
     while pos + 8 <= len(payload):
         (length,) = struct.unpack(">I", payload[pos : pos + 4])
@@ -299,15 +332,30 @@ def _strip_png(payload: bytes) -> tuple[bytes, MetadataReport]:
             raise ValueError("PNG 块长度越界")
         if ctype in names:
             removed.append(names[ctype])
+            if ctype == b"eXIf":
+                try:
+                    parsed = _read_tiff(payload[pos + 8 : pos + 8 + length])
+                    orientation = int(parsed.get("orientation") or 1)  # type: ignore[arg-type]
+                except (IndexError, struct.error, ValueError):
+                    orientation = None
         else:
             out += payload[pos:end]
+            if ctype == b"IHDR":
+                insert_at = len(out)
         pos = end
         if ctype == b"IEND":
             break
     if pos < len(payload):
         out += payload[pos:]
+    kept_orientation = orientation is not None and 2 <= orientation <= 8
+    if kept_orientation:
+        # 只留方向标签：否则竖拍 PNG 删掉 eXIf 后，浏览器/平台会把图横过来
+        position = insert_at if insert_at is not None else 8
+        out[position:position] = _png_chunk(b"eXIf", _minimal_tiff(int(orientation)))
     return bytes(out), MetadataReport(
-        stripped=True, removed=tuple(dict.fromkeys(removed))
+        stripped=True,
+        removed=tuple(dict.fromkeys(removed)),
+        note="eXIf 已删除，方向标记已保留" if kept_orientation else "",
     )
 
 
@@ -319,6 +367,7 @@ def _strip_webp(payload: bytes) -> tuple[bytes, MetadataReport]:
         raise ValueError("不是 WebP")
     chunks: list[tuple[bytes, bytes]] = []
     removed: list[str] = []
+    orientation: int | None = None
     pos = 12
     while pos + 8 <= len(payload):
         fourcc = payload[pos : pos + 4]
@@ -330,20 +379,45 @@ def _strip_webp(payload: bytes) -> tuple[bytes, MetadataReport]:
         pos = data_end + (size & 1)
         if fourcc in (b"EXIF", b"XMP "):
             removed.append("EXIF" if fourcc == b"EXIF" else "XMP")
+            if fourcc == b"EXIF":
+                tiff = data[6:] if data.startswith(b"Exif\x00\x00") else data
+                try:
+                    parsed = _read_tiff(tiff)
+                    orientation = int(parsed.get("orientation") or 1)  # type: ignore[arg-type]
+                except (IndexError, struct.error, ValueError):
+                    orientation = None
             continue
         if fourcc == b"VP8X" and data:
-            # 清掉 VP8X 里的 EXIF / XMP 标志位，避免解码器去找已经删掉的块
+            # 清掉 VP8X 里的 EXIF / XMP 标志位，避免解码器去找已经删掉的块；
+            # 方向标记要保留时，后面会把 EXIF 标志位重新置上。
             flags = bytearray(data)
             flags[0] &= ~0x0C
             data = bytes(flags)
         chunks.append((fourcc, data))
+
+    kept_orientation = orientation is not None and 2 <= orientation <= 8
+    if kept_orientation:
+        # EXIF 块只保留方向标签，避免竖拍 WebP 被浏览器横过来
+        index = next(
+            (i for i, (fourcc, _) in enumerate(chunks) if fourcc == b"VP8X"), -1
+        )
+        chunks.insert(index + 1, (b"EXIF", _minimal_tiff(int(orientation))))
+        for i, (fourcc, data) in enumerate(chunks):
+            if fourcc == b"VP8X" and data:
+                flags = bytearray(data)
+                flags[0] |= 0x08  # VP8X 的 EXIF 标志位
+                chunks[i] = (fourcc, bytes(flags))
 
     body = b"".join(
         fourcc + struct.pack("<I", len(data)) + data + (b"\x00" if len(data) & 1 else b"")
         for fourcc, data in chunks
     )
     out = b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
-    return out, MetadataReport(stripped=True, removed=tuple(removed))
+    return out, MetadataReport(
+        stripped=True,
+        removed=tuple(dict.fromkeys(removed)),
+        note="EXIF 已删除，方向标记已保留" if kept_orientation else "",
+    )
 
 
 # ---------- PSD / PSB ----------

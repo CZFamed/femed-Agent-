@@ -204,12 +204,15 @@ def load_catalog(
         return []
     assets: list[MediaAsset] = []
     for path in sorted(root.rglob("*.md")):
-        if is_summary_index_name(path.name):
-            continue
         relative = path.relative_to(root)
         asset_id = asset_id_for(relative.as_posix())
         header, body = parse_front_matter(path.read_text(encoding="utf-8"))
         if is_summary_index_header(header):
+            continue
+        # 索引文件名约定以 00_ 开头，但真实素材的描述也可能叫 00_xxx.md
+        # （例如 00_阀体.jpg 的描述）。真实描述一定有 source_file，索引没有；
+        # 只看文件名会把这类素材永久藏起来（"隐形素材"）。
+        if is_summary_index_name(path.name) and not header.get("source_file"):
             continue
         added_at = registry.registered_at(asset_id) if registry else None
         keywords = header.get("keywords") or []

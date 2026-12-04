@@ -207,14 +207,14 @@ uv pip install --python "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe
 & "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe" -m pytest -p no:cacheprovider pulse/shared/tests
 ```
 
-**全仓测试基线（2026-12-04 实测）：1041 项全绿、0 xfail。** 分布如下（`pytest --collect-only -q` 汇总）：
+**全仓测试基线（2026-12-04 实测）：1056 项全绿、0 xfail。** 分布如下（`pytest --collect-only -q` 汇总）：
 
 | 位置 | 数量 |
 | --- | --- |
 | `pulse/shared/tests/`（root） | 30 |
 | `pulse/services/publish/tests/`（A2） | 84 |
-| `pulse/services/media/tests/` | 264 |
-| `pulse/console/tests/` | 187 |
+| `pulse/services/media/tests/` | 270 |
+| `pulse/console/tests/` | 196 |
 | `pulse/services/content/tests/`（A1） | 92 |
 | `pulse/services/scheduler/tests/`（A3） | 147 |
 | `pulse/services/identity/tests/`（A3） | 63 |
@@ -224,7 +224,7 @@ uv pip install --python "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe
 
 ```powershell
 & "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe" -m pytest -p no:cacheprovider
-# 1041 passed
+# 1056 passed
 ```
 
 > 这组数字只记录**某次实测**；测试增减后不必逐处改文档，但**版本号**（§5.4 上方三处 + git tag）
