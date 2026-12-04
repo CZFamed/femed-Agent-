@@ -442,12 +442,30 @@ def check_response_complete(body: dict[str, Any]) -> None:
     实测（2026-09-11）deepseek-v4.1-flash 是推理模型：写一篇 LinkedIn 短文时
     思考就吃掉 4,000 tokens，把输出预算耗尽、正文一个字都没出。只报
     "返回内容不是 JSON" 完全没法排查，所以在这里单独拦一道。
+
+    Chat Completions 没有 ``status`` 字段，截断只体现在 ``finish_reason == "length"``；
+    两类响应都走这一道检查，否则 ``PULSE_VISION_API_STYLE=chat`` 时截断永远检测不到。
     """
-    if str(body.get("status") or "") != "incomplete":
+    choices = body.get("choices") or []
+    finish_reason = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        finish_reason = str(choices[0].get("finish_reason") or "")
+    status = str(body.get("status") or "")
+    if status != "incomplete" and finish_reason != "length":
         return
-    reason = (body.get("incomplete_details") or {}).get("reason") or "unknown"
+    reason = (body.get("incomplete_details") or {}).get("reason") or (
+        "max_output_tokens" if finish_reason == "length" else "unknown"
+    )
     usage = body.get("usage") or {}
-    reasoning = (usage.get("output_tokens_details") or {}).get("reasoning_tokens")
+    details = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if finish_reason == "length":
+        # chat 模式的 usage 用 completion_tokens 表达输出量
+        output = usage.get("output_tokens", usage.get("completion_tokens"))
+        raise OutputTruncatedError(
+            f"模型输出被上限截断（共用 {output} tokens，其中思考 {reasoning} tokens），"
+            "没能写出完整正文。请调大输出预算或降低思考强度后重试。"
+        )
     if reason == "max_output_tokens":
         raise OutputTruncatedError(
             f"模型输出被上限截断（共用 {usage.get('output_tokens')} tokens，"
@@ -466,7 +484,8 @@ def escalated_budget(limit: int, *, cap: int = 16000) -> int:
     """
     if limit <= 0:
         return 8000
-    return min(max(limit * 3, limit + 4000), cap)
+    # 不能比原预算小：配置的预算已经超过 cap 时，"放大"反而会缩水。
+    return max(limit, min(max(limit * 3, limit + 4000), cap))
 
 
 def vision_model_supports_images(model: str) -> bool:
@@ -704,15 +723,23 @@ def post_json(
                 raise
             last_error = exc
         else:
-            if response.status_code < 400:
+            if 200 <= response.status_code < 300:
                 return response.json()
             if response.status_code not in RETRYABLE_STATUS or final:
                 provider_type, provider_message = _provider_error_of(response)
+                hint = _hint_for(response.status_code, provider_type, provider_message)
+                if 300 <= response.status_code < 400:
+                    # 把 3xx 当成功会拿到一份"看起来是 JSON 的错误页"，这里显式点明配置问题
+                    location = (getattr(response, "headers", {}) or {}).get("location", "")
+                    hint = (
+                        "接口返回重定向（3xx）而不是结果，可能是 base_url 少了/多了路径，"
+                        f"或网关要求登录（Location: {location}）"
+                    )
                 raise VisionAPIError(
                     response.status_code,
                     provider_type,
                     provider_message,
-                    _hint_for(response.status_code, provider_type, provider_message),
+                    hint,
                 )
             last_error = VisionAPIError(response.status_code)
         time.sleep(RETRY_BACKOFF_S)
@@ -908,8 +935,19 @@ class VisionDescriber:
         try:
             check_response_complete(body)
         except OutputTruncatedError:
-            limit = int(payload.get("max_output_tokens") or self.config.max_output_tokens or 0)
-            retry_payload = {**payload, "max_output_tokens": escalated_budget(limit)}
+            # Responses 用 max_output_tokens，chat 用 max_tokens——写错字段等于没放大预算
+            field = (
+                "max_output_tokens"
+                if self.config.api_style == "responses"
+                else "max_tokens"
+            )
+            limit = int(
+                payload.get(field)
+                or payload.get("max_output_tokens")
+                or self.config.max_output_tokens
+                or 0
+            )
+            retry_payload = {**payload, field: escalated_budget(limit)}
             body = self._post(retry_payload)
             self.last_usage = dict(body.get("usage") or {})
             check_response_complete(body)
@@ -936,6 +974,11 @@ class VisionDescriber:
         summary = str(parsed.get("summary") or "").strip()
         details = str(parsed.get("details") or "").strip()
         raw_keywords = parsed.get("keywords") or []
+        if isinstance(raw_keywords, str):
+            # 模型偶尔把数组写成逗号分隔的一行；按字符迭代会得到单个汉字
+            raw_keywords = re.split(r"[,，、;；\s]+", raw_keywords)
+        elif not isinstance(raw_keywords, (list, tuple)):
+            raw_keywords = []
         keywords = tuple(str(item).strip() for item in raw_keywords if str(item).strip())
         if not summary and not details:
             raise ValueError("视觉模型返回内容为空")
@@ -1009,17 +1052,33 @@ def _loads_json_object(text: str) -> dict[str, Any]:
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+    preview = cleaned[:200]
+    parsed: Any = None
+    parsed_ok = False
     try:
         parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else {"summary": str(parsed)}
+        parsed_ok = True
     except json.JSONDecodeError:
-        pass
+        parsed_ok = False
+    if parsed_ok:
+        if not isinstance(parsed, dict):
+            # 模型返回 null / 数组时不能包成 {"summary": "None"} 混入库
+            raise ValueError(
+                f"视觉模型返回的不是 JSON 对象（{type(parsed).__name__}）：{preview!r}"
+            )
+        return parsed
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start >= 0 and end > start:
-        parsed = json.loads(cleaned[start : end + 1])
-        return parsed if isinstance(parsed, dict) else {}
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"视觉模型返回内容不是 JSON（{exc.msg}）：{preview!r}") from exc
+        if isinstance(parsed, dict):
+            return parsed
+        raise ValueError(
+            f"视觉模型返回的不是 JSON 对象（{type(parsed).__name__}）：{preview!r}"
+        )
     # 把原文带出来：被 max_output_tokens 截断时，只看"不是 JSON"根本没法排查
-    preview = (cleaned or "")[:200]
     raise ValueError(f"视觉模型返回内容不是 JSON（可能被输出上限截断）：{preview!r}")
 
 

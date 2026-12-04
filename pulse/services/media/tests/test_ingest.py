@@ -582,3 +582,90 @@ def test_ingestor_without_ledger_still_moves_and_deletes(tmp_path) -> None:
     moved = ingestor.move_asset(asset, process="加工件", sub_process="机床件")
     assert moved.asset_id != asset.asset_id
     assert ingestor.delete_asset(moved).is_dir()
+
+
+def test_video_uses_its_own_size_limit_instead_of_the_image_limit(
+    tmp_path, monkeypatch
+) -> None:
+    """视频走 MAX_VIDEO_BYTES：超过图片上限但没超视频上限的视频必须能入库。"""
+    import pulse.services.media.ingest as ingest_module
+
+    monkeypatch.setattr(ingest_module, "MAX_VIDEO_BYTES", 8 * 1024)
+    ingestor = make_ingestor(tmp_path, max_bytes=1024)
+    video = b"\x00\x00\x00\x18ftypisom" + b"v" * (4 * 1024)
+
+    asset = ingestor.add_media(
+        file_name="pour.mp4",
+        process="生产流程",
+        sub_process="发泡",
+        data=video,
+        keywords=("浇注",),
+        summary="浇注视频",
+        added_at=NOW,
+    )
+
+    assert asset.is_video is True
+    with pytest.raises(UnsupportedMediaError, match="超过上限"):
+        ingestor.add_image(
+            file_name="too_big.jpg",
+            process="铸件",
+            sub_process="阀体",
+            data=JPEG + b"x" * 2048,
+            added_at=NOW,
+        )
+
+
+def test_keywords_with_quotes_round_trip_through_front_matter(tmp_path) -> None:
+    """关键词里出现英寸符号 1/2" 时，转义后必须能被解析回同一个值。"""
+    from pulse.services.media.catalog import parse_front_matter
+
+    ingestor = make_ingestor(tmp_path)
+    asset = ingestor.add_image(
+        file_name="valve_quote.jpg",
+        process="铸件",
+        sub_process="阀体",
+        data=JPEG,
+        keywords=('1/2" 螺纹', "grey iron"),
+        summary="带英寸螺纹的阀体",
+        added_at=NOW,
+    )
+
+    text = Path(asset.description_path).read_text(encoding="utf-8")
+    header, _ = parse_front_matter(text)
+    assert header["keywords"] == ['1/2" 螺纹', "grey iron"]
+    assert asset.keywords == ('1/2" 螺纹', "grey iron")
+
+
+def test_video_description_heading_is_not_image_wording(tmp_path) -> None:
+    """视频描述标题不能写成"图片描述"，否则人工排查时会被误导。"""
+    ingestor = make_ingestor(tmp_path)
+    asset = ingestor.add_media(
+        file_name="pour_2.mp4",
+        process="生产流程",
+        sub_process="发泡",
+        data=b"\x00\x00\x00\x18ftypisom" + b"v" * 512,
+        summary="浇注视频",
+        added_at=NOW,
+    )
+
+    text = Path(asset.description_path).read_text(encoding="utf-8")
+    assert "# pour_2.mp4 视频描述" in text
+
+
+def test_metadata_note_is_kept_when_stripping_fails(tmp_path) -> None:
+    """剥离失败/跳过时必须把原因写进描述与目录，而不是静默当成已剥离。"""
+    ingestor = make_ingestor(tmp_path)
+    asset = ingestor.add_media(
+        file_name="broken.mp4",
+        process="生产流程",
+        sub_process="发泡",
+        data=b"not-a-real-mp4",
+        summary="坏视频",
+        added_at=NOW,
+    )
+
+    assert asset.metadata_stripped is False
+    assert asset.metadata_note
+    catalog = load_catalog(tmp_path / "RAG知识库" / "图片描述", ingestor.registry)
+    assert catalog[0].metadata_note == asset.metadata_note
+

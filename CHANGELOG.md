@@ -1,3 +1,28 @@
+## [1.23.34] — 2026-12-04
+
+### 问题
+- Reddit 变体不生成 `title`：`title` 只在 video 模板下填充，而契约要求 Reddit 必填标题，队列生成的 Reddit 变体在 `assert_valid()` 处直接失败（P2-CONTENT-1）。
+- 生成失败会留下 `status=draft, fields={}` 的空变体：`create_variant` 早于契约校验，审批台可见脏数据，重试再产生重复（P2-CONTENT-2）。
+- 队列消费不幂等：同一 brief+平台重复投递会新建变体；重复提交同一 brief 会把 token 预算账本清零；`self_review` 统计全库变体而非本 brief；`charge` 早于契约校验，配置错误也烧预算（P2-CONTENT-3）。
+- 视频走图片的 20MB 上限：`MAX_VIDEO_BYTES` 定义了却从未使用，素材库现有视频被拒（P2-MEDIA-1）。
+- 视觉模型返回 `null`/数组时被包装成 `summary="None"`；chat 模式截断检测不到；`keywords` 是字符串时被按字符拆开；3xx 被当成成功（P2-DESCRIBE-1）。
+- 文案禁用语只挡 `"leading manufacturer"`，裸 `leading` 可绕过；VK 俄中双语拆分依赖拉丁字母，俄文段永不拆分；两段语言互换、缺首条评论都静默通过（P2-CAPTION-1）。
+- 描述头部关键词未转义，`1/2"` 这种英寸符号会把整行 YAML 写坏；视频描述标题仍写"图片描述"；元数据剥离失败原因被丢弃，目录里看不出"为什么没剥掉"（P2-INGEST-1）。
+
+### 改动
+- `pulse/services/content/generator.py`：Reddit 也生成 title；先 `build_unified_post` 校验再 `charge`、再落库；同 source+platform 复用既有变体并只补字段/素材；`submit_brief` 用 `setdefault` 建 Router；`self_review` 只统计本 brief 的变体；manual media 时不再谎报缺位次素材。
+- `pulse/services/media/describe.py`：非 JSON 对象直接报错并带截断信息；chat 模式 `finish_reason=length` 视为截断；双模式重试分别使用正确的预算字段并放大；字符串 keywords 按分隔符切分；只把 2xx 当成功。
+- `pulse/services/media/captions.py`：禁用语补裸 `leading`；双语拆分改按字形判断（ru→西里尔、zh→汉字、en→拉丁），段序写反时自动重排并告警；缺首条评论时记为检查失败；`escalated_budget` 在配置已超上限时不再缩水。
+- `pulse/services/media/ingest.py`：PSD/视频分别走 `MAX_PSD_BYTES`/`MAX_VIDEO_BYTES`；关键词与 `metadata_note` 按双引号标量转义；视频描述标题用 `content_type`；`MediaAsset.metadata_note` 落盘并在目录里可见；`update_asset`/`move_asset` 保留剥离备注。
+- `pulse/services/media/catalog.py`：`MediaAsset.metadata_note` 字段；解析头部支持 `\"` / `\\` 反向转义，关键词可无损回读。
+- 新增 18 项回归测试：内容域 5 项、`test_describe.py` 5 项、`test_captions.py` 4 项、`test_ingest.py` 4 项。
+
+### 验证
+- 全仓 **1041 项全绿、0 xfail**（1.23.33 为 1023）；内容域 92 项、媒体域 264 项。
+- 说明：YouTube 仍要求调用方人工提供视频素材（媒体库契约只覆盖 linkedin/facebook/tiktok/vk 四个平台的位次口径），本次不改契约；`00_` 前缀素材、PNG/WebP 方向信息、XMP 扩展段等未修项留在 TASKS 的已知缺口里。
+
+---
+
 ## [1.23.33] — 2026-12-04
 
 ### 问题

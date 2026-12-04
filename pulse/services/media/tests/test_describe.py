@@ -925,7 +925,9 @@ def test_escalated_budget_math() -> None:
     assert describe_module.escalated_budget(2000) == 6000
     assert describe_module.escalated_budget(4000) == 12000
     assert describe_module.escalated_budget(0) == 8000, "没配上限时给个安全值"
-    assert describe_module.escalated_budget(100000) == 16000, "要有天花板，别真发一个天价预算"
+    assert describe_module.escalated_budget(8000) == 16000, "有天花板，别真发一个天价预算"
+    # 配置本身已超过天花板时不能缩水——缩水后的重试必然再次截断，纯浪费调用
+    assert describe_module.escalated_budget(100000) == 100000
 
 
 def test_describe_retries_with_bigger_budget_when_truncated() -> None:
@@ -976,3 +978,128 @@ def test_default_output_budget_leaves_headroom() -> None:
     """实测输出最多 1429 token；上限要留出足够冗余。"""
     assert VisionConfig().max_output_tokens >= 4000
 
+
+
+# ---------------------------------------------------------------------------
+# P2 回归：chat 截断、非对象 JSON、字符串关键词、3xx 不算成功、重试预算字段
+# ---------------------------------------------------------------------------
+
+
+def test_chat_finish_reason_length_is_treated_as_truncation() -> None:
+    body = {
+        "choices": [
+            {"finish_reason": "length", "message": {"content": '{"summary": "机床'}}
+        ],
+        "usage": {
+            "completion_tokens": 4000,
+            "completion_tokens_details": {"reasoning_tokens": 3900},
+        },
+    }
+    with pytest.raises(OutputTruncatedError) as excinfo:
+        describe_module.check_response_complete(body)
+    assert "4000" in str(excinfo.value)
+
+
+def test_non_object_json_is_reported_instead_of_wrapped_as_none() -> None:
+    with pytest.raises(ValueError, match="不是 JSON 对象"):
+        describe_module._loads_json_object("null")
+    with pytest.raises(ValueError, match="不是 JSON 对象"):
+        describe_module._loads_json_object("[1, 2, 3]")
+
+
+def test_chat_retry_escalates_max_tokens_not_max_output_tokens() -> None:
+    payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "length", "message": {"content": '{"summary": "机'}}
+                    ],
+                    "usage": {"completion_tokens": 4000},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "灰色机床床身铸件",
+                                    "details": "机组旁堆放的床身铸件。",
+                                    "keywords": ["机床床身"],
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    describer = VisionDescriber(
+        VisionConfig(api_key="k", model="vision-test", api_style="chat", max_output_tokens=2000),
+        client=client,
+    )
+    description = describer.describe(
+        _png(800, 600), file_name="IMG_2.png", process="铸件", sub_process="机床件"
+    )
+
+    assert description.summary == "灰色机床床身铸件"
+    assert payloads[1]["max_tokens"] > payloads[0]["max_tokens"]
+    assert "max_output_tokens" not in payloads[1]
+
+
+def test_string_keywords_are_split_not_iterated_by_character() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "灰色阀体铸件",
+                                    "details": "可见灰色阀体。",
+                                    "keywords": "阀体、铸件, 灰色",
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    describer = VisionDescriber(
+        VisionConfig(api_key="k", model="vision-test", api_style="chat"), client=client
+    )
+    description = describer.describe(
+        _png(400, 300), file_name="IMG_4.png", process="铸件", sub_process="阀体"
+    )
+
+    assert description.keywords == ("阀体", "铸件", "灰色")
+    assert all(len(item) > 1 for item in description.keywords)
+
+
+def test_redirect_is_not_treated_as_success() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302, headers={"location": "https://login.example.com/"}, content=b""
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = VisionConfig(api_key="k", model="vision-test", api_style="chat")
+    with pytest.raises(VisionAPIError) as excinfo:
+        describe_module.post_json(config, {"model": "vision-test"}, client=client)
+    assert excinfo.value.status == 302
+    assert "重定向" in (excinfo.value.hint or "")

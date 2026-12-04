@@ -565,3 +565,77 @@ def test_bilingual_caption_splits_text_when_model_forgets_text_alt() -> None:
     )
     assert result.text_alt == chinese
     assert result.text == f"{english.strip()}\n\n{chinese.strip()}"
+
+
+# ---------------------------------------------------------------------------
+# P2 回归：裸 leading、俄中双语拆分、段序互换、首条评论校验
+# ---------------------------------------------------------------------------
+
+
+def test_validate_flags_bare_leading() -> None:
+    """报告 §8.3 禁止裸 leading，不只 "leading manufacturer"。"""
+    checks, warnings = validate_caption(
+        _spec(), "We are a leading supplier of castings", ("#casting",)
+    )
+    assert _check(checks, "禁用语").ok is False
+    assert "leading" in "".join(warnings) or "leading" in _check(checks, "禁用语").detail
+
+
+def test_bilingual_ru_zh_splits_when_model_merges_both_segments() -> None:
+    """俄→中双语：模型把两段都写进 text 时，不能因为"没有拉丁字母"就不拆。"""
+    russian = "Большинство станкостроительных заводов не имеет собственного цеха. " * 5
+    chinese = "大多数机床整机厂并没有自己的铸造厂，铸造与粗加工通常分开报价。" * 8
+    client = _client(
+        json.dumps(
+            {"text": f"{russian}\n\n{chinese}", "hashtags": ["#casting", "#machining"]},
+            ensure_ascii=False,
+        )
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="vk",
+        materials=[_material(summary="阀体铸造与粗加工")],
+        client=client,
+        bilingual=True,
+    )
+    assert result.language == "ru"
+    assert result.text == f"{russian.strip()}\n\n{chinese.strip()}"
+    assert result.text_alt == chinese.strip()
+    assert result.alt_language == "zh"
+    assert not any("只得到一段" in item for item in result.warnings)
+
+
+def test_bilingual_swapped_segments_are_reordered() -> None:
+    """两段顺序写反时按语言换回来，不能靠模型自觉。"""
+    russian = "Мы льём и обрабатываем детали на одном производстве. " * 5
+    chinese = "我们在同一座工厂完成铸造与粗加工。" * 12
+    client = _client(
+        json.dumps(
+            {"text": chinese, "text_alt": russian, "hashtags": ["#casting", "#machining"]},
+            ensure_ascii=False,
+        )
+    )
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="vk",
+        materials=[_material()],
+        client=client,
+        bilingual=True,
+    )
+    assert result.text == f"{russian.strip()}\n\n{chinese.strip()}"
+    assert result.text_alt == chinese.strip()
+    assert any("顺序写反" in item for item in result.warnings)
+
+
+def test_missing_first_comment_is_flagged_for_linkedin() -> None:
+    """needs_first_comment 以前只进提示词，从不校验。"""
+    text = "Most machine tool builders do not own a foundry; we cast and pre-machine in one plant."
+    client = _client(json.dumps({"text": text, "hashtags": ["#casting"]}, ensure_ascii=False))
+    result = generate_caption(
+        VisionConfig(api_key="k"),
+        platform="linkedin",
+        materials=[_material()],
+        client=client,
+    )
+    assert _check(result.checks, "首条评论").ok is False
+    assert any("首条评论" in item for item in result.warnings)

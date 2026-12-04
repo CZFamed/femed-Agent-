@@ -35,6 +35,7 @@ from pulse.services.content.variants import (
 )
 from pulse.services.media.platforms import platform_profile
 from pulse.shared.enums import ContentType, Platform
+from pulse.shared.ids import new_variant_id
 from pulse.shared.models import MediaItem
 
 #: 队列任务名（契约 §5）
@@ -256,7 +257,12 @@ class StubCopywriter:
             extra=request.brief.extra_terms,
             max_count=template.hashtag_max,
         )
-        title = request.brief.topic[:100] if template.content_type == "video" else None
+        # 契约 §2：YouTube / Reddit 必填 title（video 模板与红迪帖子都要有标题）
+        title = (
+            request.brief.topic[:100]
+            if template.content_type == "video" or template.platform == "reddit"
+            else None
+        )
         bilingual = bool(getattr(request.brief, "bilingual", False)) and template.platform != "vk"
         if bilingual:
             pair = tuple(getattr(request.brief, "bilingual_languages", ("en", "zh")) or ("en", "zh"))
@@ -321,7 +327,11 @@ class ContentService:
         brief = parse_brief(payload)
         existing = self.store.content_by_brief(brief.brief_id)
         self._briefs[brief.brief_id] = brief
-        self._routers[brief.brief_id] = ModelRouter(budget=TokenBudget(brief.token_budget))
+        # 重复提交同一 brief 时保留原预算账本（setdefault），否则等于把已花的
+        # token 一笔勾销、绕过熔断（全仓审计 A1 项）。
+        self._routers.setdefault(
+            brief.brief_id, ModelRouter(budget=TokenBudget(brief.token_budget))
+        )
         if existing is not None:
             return existing
         return self.store.create_content(
@@ -399,12 +409,12 @@ class ContentService:
         profile = platform_profile(template.platform)
         expected_orders = {slot.order for slot in profile.slots} if profile is not None else set()
         media_brief = selection.media_brief() if selection is not None else ""
-        # 缺口说明一律走这里（中文），正文只留英文占位符——契约 §2 的 text/text_zh 分工
-        gaps = (
-            (selection.gaps if selection is not None else ())
-            + missing_slot_gaps(selection, expected_orders)
-            + extra_gaps
-        )
+        # 缺口说明一律走这里（中文），正文只留英文占位符——契约 §2 的 text/text_zh 分工。
+        # 人工指定了 media 时不再报"位次缺素材"：素材是调用方给全的，报缺就是误报。
+        gaps = selection.gaps if selection is not None else ()
+        if not manual_media:
+            gaps = gaps + missing_slot_gaps(selection, expected_orders)
+        gaps = gaps + extra_gaps
         request = CopyRequest(
             platform=template.platform,
             brief=brief,
@@ -416,9 +426,6 @@ class ContentService:
             slot_terms=slot_terms_from_selection(selection),
         )
         draft = self.copywriter.write(request)
-
-        # 预算熔断点：超预算直接抛 TokenBudgetExceeded，不静默截断
-        self.router_for(brief_id).charge(TASK_LONG_FORM, draft.tokens_used)
 
         if manual_media:
             media_items, media_meta = manual_media, ()
@@ -443,19 +450,32 @@ class ContentService:
                 details={"platform": template.platform, "provided": sorted(self.accounts)},
             )
 
-        record = self.store.create_variant(
-            source_id=source.id,
-            platform=variant_draft.platform,
-            fields={},
-            ai_score=draft.ai_score,
-        )
+        # 队列消费幂等：同一 (source, platform) 复用已有变体，重复消息不再造第二条。
+        existing = self._variant_for(source.id, template.platform)
+        variant_id = existing.id if existing is not None else new_variant_id()
+
+        # 先按契约校验、再落库：生成失败时不留 status=draft、fields={} 的空变体。
         post = build_unified_post(
             draft=variant_draft,
             source_id=source.id,
             account=binding,
-            variant_id=record.id,
+            variant_id=variant_id,
             scheduled_at=scheduled_at,
         )
+
+        # 预算熔断点：契约校验通过后才扣费，配置错误不烧掉 brief 的 token 预算。
+        self.router_for(brief_id).charge(TASK_LONG_FORM, draft.tokens_used)
+
+        if existing is None:
+            record = self.store.create_variant(
+                source_id=source.id,
+                platform=variant_draft.platform,
+                fields={},
+                ai_score=draft.ai_score,
+                variant_id=variant_id,
+            )
+        else:
+            record = existing
         derived = DerivedVariant(
             variant_id=record.id,
             source_id=source.id,
@@ -464,9 +484,17 @@ class ContentService:
         )
         # 把生成结果写回 variants.fields（契约 §6）
         self.store.update_variant_fields(record.id, derived.fields())
-        if media_items:
+        if media_items and not self.store.media_for_variant(record.id):
             self.store.attach_media(record.id, media_items, media_meta=media_meta)
         return derived
+
+    def _variant_for(self, source_id: str, platform: str):
+        """取同一核心内容下该平台已生成的变体（没有就返回 None），用于重投幂等。"""
+        wanted = Platform(platform)
+        for record in self.store.variants_for_source(source_id):
+            if record.platform is wanted:
+                return record
+        return None
 
     def _media_items(
         self, selection: MediaSelection | None
@@ -527,7 +555,10 @@ class ContentService:
         from pulse.services.content.router import TASK_SELF_REVIEW
 
         route = self.router_for(brief_id).charge(TASK_SELF_REVIEW, tokens_used)
-        variants = self.store.list_variants()
+        # 只统计本 brief 派生出来的变体；以前是 list_variants()（全库），
+        # 会把别的 brief 的草稿也算进"本轮复核了多少条"。
+        source = self.store.content_by_brief(brief_id)
+        variants = self.store.variants_for_source(source.id) if source is not None else ()
         return {
             "brief_id": brief_id,
             "model": route.model,

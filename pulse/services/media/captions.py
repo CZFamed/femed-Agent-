@@ -36,7 +36,9 @@ from pulse.services.media.platforms import PlatformProfile, platform_profile
 BANNED_PHRASES: tuple[str, ...] = (
     "world-class",
     "world class",
-    "leading manufacturer",
+    # 报告 §8.3 明令禁止裸 "leading"（不止 "leading manufacturer"）；
+    # 只做提示/告警，不拦发布。
+    "leading",
     "no.1",
     "no. 1",
     "best price",
@@ -75,6 +77,21 @@ _EMOJI_PATTERN = re.compile(
     "\U0001F1E6-\U0001F1FF"
     "]"
 )
+
+
+def _segment_matches(language: str, segment: str) -> bool:
+    """粗判一段文字是否像目标语言（只看字形，不做语义判断）。
+
+    双语帖子要按语言拆分/核对段序，不能依赖"含拉丁字母"这种条件：
+    俄语段里一个拉丁字母都没有，中文段也没有。
+    """
+    if language == "ru":
+        return bool(_CYRILLIC_PATTERN.search(segment))
+    if language == "zh":
+        return bool(_CJK_PATTERN.search(segment))
+    if language == "en":
+        return bool(_LATIN_PATTERN.search(segment))
+    return False
 
 
 @dataclass(frozen=True)
@@ -592,6 +609,26 @@ def _extract_text(body: dict[str, Any], api_style: str) -> str:
     return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
 
+def _check_first_comment(
+    spec: CaptionSpec, checks: Iterable[CaptionCheck], first_comment: str
+) -> tuple[tuple[CaptionCheck, ...], tuple[str, ...]]:
+    """``needs_first_comment`` 以前只写进提示词、从不校验；这里补一条显式检查。"""
+    items = tuple(checks)
+    if not spec.needs_first_comment or first_comment.strip():
+        return items, ()
+    return (
+        items
+        + (
+            CaptionCheck(
+                "首条评论",
+                False,
+                "该平台建议把链接/补充说明放首条评论，但模型没有返回 first_comment，发布前请补。",
+            ),
+        ),
+        ("缺少首条评论（first_comment），发布前请人工补一条。",),
+    )
+
+
 def generate_caption(
     config: VisionConfig,
     *,
@@ -704,13 +741,40 @@ def generate_caption(
     alt = str(parsed.get("text_alt") or "").strip() if bilingual else ""
     warnings: list[str] = []
     if bilingual and not alt:
-        # 模型可能把两段直接写进了 text：按空行拆一次，能拆开就用
+        # 模型可能把两段直接写进了 text：按空行拆一次，能拆开就用。
+        # 拆分条件按"每一段是否像对应语言"判断，而不是"含拉丁字母"——
+        # 俄→中双语里一个拉丁字母都没有，旧条件会让俄语段永远拆不开。
         parts = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
-        if len(parts) >= 2 and _CJK_PATTERN.search(text) and _LATIN_PATTERN.search(text):
+        if (
+            len(parts) >= 2
+            and _segment_matches(primary, parts[0])
+            and _segment_matches(secondary, parts[1])
+        ):
             text = parts[0]
             alt = "\n\n".join(parts[1:])
+        elif (
+            len(parts) >= 2
+            and _segment_matches(primary, parts[1])
+            and _segment_matches(secondary, parts[0])
+        ):
+            warnings.append(
+                f"模型把两段顺序写反了（第一段不是{CAPTION_LANGUAGES[primary]}），已按语言顺序重排。"
+            )
+            text = parts[1]
+            alt = parts[0]
         else:
             warnings.append("模型没有单独返回第二语言正文（text_alt），本次只得到一段。")
+    if bilingual and alt and not _segment_matches(primary, text):
+        if _segment_matches(secondary, text) and _segment_matches(primary, alt):
+            # 两段都给了但顺序反了：按语言兑换回来
+            text, alt = alt, text
+            warnings.append(
+                f"模型把两段顺序写反了（第一段不是{CAPTION_LANGUAGES[primary]}），已按语言顺序互换。"
+            )
+        else:
+            warnings.append(
+                f"第一段看起来不是{CAPTION_LANGUAGES[primary]}，请人工复核双语段序。"
+            )
     if bilingual and alt:
         published = f"{text}\n\n{alt}"
         zh_part = text if primary == "zh" else (alt if secondary == "zh" else "")
@@ -726,12 +790,15 @@ def generate_caption(
             segment_lengths=(text, alt),
         )
         warnings += list(more_warnings)
+        first_comment = str(parsed.get("first_comment") or "").strip()
+        checks, comment_warnings = _check_first_comment(spec, checks, first_comment)
+        warnings += list(comment_warnings)
         return CaptionResult(
             platform=spec.key,
             language=primary,
             text=published,
             hashtags=hashtags,
-            first_comment=str(parsed.get("first_comment") or "").strip(),
+            first_comment=first_comment,
             text_zh=zh_part,
             text_alt=alt,
             alt_language=secondary,
@@ -746,12 +813,15 @@ def generate_caption(
         text_zh = text
     checks, more_warnings = validate_caption(spec, text, hashtags, text_zh, language=lang)
     warnings += list(more_warnings)
+    first_comment = str(parsed.get("first_comment") or "").strip()
+    checks, comment_warnings = _check_first_comment(spec, checks, first_comment)
+    warnings += list(comment_warnings)
     return CaptionResult(
         platform=spec.key,
         language=lang,
         text=text,
         hashtags=hashtags,
-        first_comment=str(parsed.get("first_comment") or "").strip(),
+        first_comment=first_comment,
         text_zh=text_zh,
         checks=checks,
         warnings=tuple(warnings),

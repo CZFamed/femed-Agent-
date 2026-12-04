@@ -274,6 +274,7 @@ class MediaIngestor:
                 uploaded_by=uploader,
                 shooting_time=metadata.captured_at,
                 metadata_stripped=metadata.stripped,
+                metadata_note=metadata.note,
                 review_flags=flags,
                 review_source=source,
             ),
@@ -318,6 +319,7 @@ class MediaIngestor:
             uploaded_by=uploader,
             shooting_time=metadata.captured_at,
             metadata_stripped=metadata.stripped,
+            metadata_note=metadata.note,
             review_flags=flags,
             review_source=source,
         )
@@ -338,8 +340,14 @@ class MediaIngestor:
             raise UnsupportedMediaError("必须提供 data 或 source_path")
         if not payload:
             raise UnsupportedMediaError("空文件")
-        # 设计稿（PSD/PSB）比实拍图大得多，单独给上限；其余仍按 max_bytes 卡
-        limit = MAX_PSD_BYTES if suffix in PSD_SUFFIXES else self.max_bytes
+        # 设计稿（PSD/PSB）比实拍图大得多，单独给上限；视频也远比图片大，
+        # 不能拿 MAX_IMAGE_BYTES 卡（MAX_VIDEO_BYTES 定义了却一直没用）。
+        if suffix in PSD_SUFFIXES:
+            limit = MAX_PSD_BYTES
+        elif suffix in ALLOWED_VIDEO_SUFFIXES:
+            limit = MAX_VIDEO_BYTES
+        else:
+            limit = self.max_bytes
         if len(payload) > limit:
             raise UnsupportedMediaError(
                 f"文件超过上限 {limit // (1024 * 1024)} MB（{suffix or '该格式'}）"
@@ -364,10 +372,12 @@ class MediaIngestor:
         uploaded_by: str = "",
         shooting_time: str = "",
         metadata_stripped: bool = False,
+        metadata_note: str = "",
         review_flags: tuple[str, ...] = (),
         review_source: str = "",
     ) -> str:
-        keyword_text = ", ".join(f'"{item}"' for item in keywords)
+        # 关键词里可能出现英寸符号（1/2"）或反斜杠，未转义会把整行 YAML 写坏
+        keyword_text = ", ".join(_quote_keyword(item) for item in keywords)
         heading = summary or f"{file_name} 实拍素材"
         body = details or "本图为新入库实拍素材，尚未补充细节说明。"
         # 溯源字段必须落盘：图发出去被问"哪来的、谁授权的"，答案要在这份描述里，
@@ -381,6 +391,8 @@ class MediaIngestor:
         if shooting_time:
             provenance += f'shooting_time: "{_one_line(shooting_time)}"\n'
         provenance += f"metadata_stripped: {'true' if metadata_stripped else 'false'}\n"
+        if metadata_note:
+            provenance += f"metadata_note: {_quote_keyword(metadata_note)}\n"
         # 复核提示同样落盘：发布前要按它拦/提示，不能只活在这次上传的内存里
         flag_text = ", ".join(f'"{key}"' for key in normalize_keys(review_flags))
         provenance += f"review_flags: [{flag_text}]\n"
@@ -397,7 +409,7 @@ class MediaIngestor:
             f'brand: "{self.brand}"\n'
             f"{provenance}"
             "---\n\n"
-            f"# {file_name} 图片描述\n\n"
+            f"# {file_name} {content_type}\n\n"
             f"## {heading}\n\n"
             f"{body}\n"
         )
@@ -535,6 +547,7 @@ class MediaIngestor:
             uploaded_by=provenance["uploaded_by"],
             shooting_time=provenance["shooting_time"],
             metadata_stripped=provenance["metadata_stripped"],
+            metadata_note=provenance["metadata_note"],
             review_flags=provenance["review_flags"],
             review_source=provenance["review_source"],
         )
@@ -630,6 +643,7 @@ class MediaIngestor:
             uploaded_by=provenance["uploaded_by"],
             shooting_time=provenance["shooting_time"],
             metadata_stripped=provenance["metadata_stripped"],
+            metadata_note=provenance["metadata_note"],
             review_flags=provenance["review_flags"],
             review_source=provenance["review_source"],
         )
@@ -726,6 +740,17 @@ def _parse_added_at(header: dict[str, Any]) -> datetime | None:
         return None
 
 
+def _quote_keyword(value: str) -> str:
+    """把关键词写成安全的 YAML 双引号标量。
+
+    英寸符号（1/2"）、反斜杠、换行不处理的话，会把 ``keywords: [...]`` 整行写坏，
+    后面所有素材的解析都会连坐。
+    """
+    text = " ".join(str(value or "").split())
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def _provenance(header: dict[str, Any], asset: MediaAsset) -> dict[str, Any]:
     """从描述头部读回来源/授权字段（编辑描述、换品类时必须原样带上）。
 
@@ -744,6 +769,7 @@ def _provenance(header: dict[str, Any], asset: MediaAsset) -> dict[str, Any]:
         "uploaded_by": str(header.get("uploaded_by") or asset.uploaded_by),
         "shooting_time": str(header.get("shooting_time") or asset.shooting_time),
         "metadata_stripped": stripped or asset.metadata_stripped,
+        "metadata_note": str(header.get("metadata_note") or asset.metadata_note),
         "review_flags": normalize_keys(header.get("review_flags")) or normalize_keys(asset.review_flags),
         "review_source": str(header.get("review_source") or asset.review_source),
     }

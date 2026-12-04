@@ -378,3 +378,84 @@ def test_russian_caption_keeps_a_chinese_master() -> None:
     assert derived.post.caption.lang == "ru"
     assert derived.post.caption.text_zh
     assert "中文" in derived.post.caption.text_zh
+
+# ---------------------------------------------------------------------------
+# P2 回归：title 必填、失败不留空变体、重投幂等、预算不被配置错误烧掉
+# ---------------------------------------------------------------------------
+
+
+def test_reddit_variant_gets_title_and_passes_contract() -> None:
+    """契约 §2：Reddit 必填 title；以前 title 只在 video 模板里生成。"""
+    service = ContentService(
+        accounts={
+            "reddit": AccountBinding(
+                account_id="acct_rd_1",
+                platform=Platform.REDDIT,
+                options={"subreddit": "machining"},
+            )
+        }
+    )
+    brief_id = service.submit_brief(_payload(platforms=["reddit"])).brief_id
+
+    derived = service.generate_variant(brief_id, "reddit")
+
+    assert derived.post.title
+    assert derived.post.validate() == []
+
+
+def test_contract_failure_does_not_leave_an_empty_variant() -> None:
+    """校验失败时不能留下 status=draft、fields={} 的空变体（审批台会看到脏数据）。"""
+    service = ContentService(
+        accounts={"youtube": AccountBinding(account_id="acct_yt_1", platform=Platform.YOUTUBE)}
+    )
+    brief_id = service.submit_brief(_payload(platforms=["youtube"])).brief_id
+
+    with pytest.raises(ContentError, match="必须提供视频素材"):
+        service.generate_variant(brief_id, "youtube")
+
+    assert service.store.list_variants() == ()
+
+
+def test_repeated_generation_reuses_the_variant_record() -> None:
+    """队列重投必须幂等：同一 (source, platform) 不产生第二条变体、不重复登记素材。"""
+    service = _service()
+    brief_id = service.submit_brief(_payload()).brief_id
+
+    first = service.generate_variant(brief_id, "linkedin")
+    media_count = len(service.store.media_for_variant(first.variant_id))
+    second = service.generate_variant(brief_id, "linkedin")
+
+    assert second.variant_id == first.variant_id
+    assert len(service.store.list_variants()) == 1
+    assert len(service.store.media_for_variant(second.variant_id)) == media_count
+
+
+def test_failed_generation_does_not_burn_the_budget() -> None:
+    """配置/契约错误在校验前就失败，不应扣掉 brief 的 token 预算。"""
+    accounts = {
+        "youtube": AccountBinding(account_id="acct_yt_1", platform=Platform.YOUTUBE),
+        "linkedin": _accounts()["linkedin"],
+    }
+    service = ContentService(accounts=accounts)
+    brief_id = service.submit_brief(_payload(platforms=["youtube"], token_budget=2_500)).brief_id
+
+    with pytest.raises(ContentError):
+        service.generate_variant(brief_id, "youtube")
+
+    # 上一次失败没有扣费，这一笔仍在预算内
+    derived = service.generate_variant(brief_id, "linkedin")
+    assert derived.post.platform is Platform.LINKEDIN
+
+
+def test_self_review_counts_only_this_briefs_variants() -> None:
+    service = _service()
+    first_brief = service.submit_brief(_payload(brief_id="b_first")).brief_id
+    second_brief = service.submit_brief(
+        _payload(brief_id="b_second", token_budget=20_000)
+    ).brief_id
+    service.generate_variant(first_brief, "linkedin")
+    service.generate_variant(second_brief, "linkedin")
+
+    review = service.self_review(first_brief)
+
+    assert review["variants_reviewed"] == 1
