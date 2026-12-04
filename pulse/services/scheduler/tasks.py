@@ -66,7 +66,17 @@ def publish_dispatch(
             "reason": "未注入发布网关（sink），仅登记投递，未推进状态",
         }
 
-    dispatcher.mark_dispatching(jid)
+    claimed = dispatcher.mark_dispatching(jid)
+    if claimed is None:
+        # 队列重投/重复消费：CAS 没抢到，说明另一个 worker 已经在处理这条任务。
+        # 这里必须直接返回，**不能**再调网关（否则同一帖会被发两次）。
+        return {
+            "task": TASK_PUBLISH_DISPATCH,
+            "job_id": jid,
+            "unified_post_id": upid,
+            "dispatched": False,
+            "reason": "任务已被其它投递抢占或不在待投递状态，跳过重复消息",
+        }
     try:
         result: Any = sink.dispatch(jid, upid)
     except Exception as exc:  # noqa: BLE001 - 网关异常统一归为可重试

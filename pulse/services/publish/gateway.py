@@ -129,9 +129,13 @@ class PublishGateway:
             attempts=1,
         )
 
-        # 第一层幂等：唯一索引语义占位。抢不到说明这条已投递过。
+        # 第一层幂等：唯一索引语义占位。抢不到时先看是不是"退避重投"——
+        # 只有状态为 retrying 的记录才允许重新打开（attempts+1），否则按重复消息处理。
         if not self._store.claim(record):
-            return self._duplicate_outcome(post.unified_post_id)
+            reopened = self._store.reopen_retry(record, now=now)
+            if reopened is None:
+                return self._duplicate_outcome(post.unified_post_id, str(post.platform))
+            record = reopened
 
         # 合规硬拦截：网关必须拒绝发布（契约 §2），且不触达平台。
         if post.compliance.blocked:
@@ -303,6 +307,24 @@ class PublishGateway:
             alert = window.alert_message(now) if window.expired(now) else None
             return self._outcome(record, alert=alert)
 
+        if status is PublishJobStatus.RETRYING:
+            # 收敛轮询遇到可重试错误：**保持** pending_finalize 等下一次轮询，
+            # 不能落成 retrying——那会让第 271 行的幂等短路把回执永久锁死
+            # （A6 审计 F-2）。把错误信息记下来，deadline 不续期。
+            record = self._store.save(
+                record.evolve(
+                    result=result,
+                    platform_post_id=result.platform_post_id or record.platform_post_id,
+                    post_url=result.post_url or record.post_url,
+                    error_class=result.error_class,
+                    error_message=result.error_message,
+                )
+            )
+            return self._outcome(
+                record,
+                alert="收敛轮询遇到可重试错误，保持 pending_finalize，等待下一次轮询",
+            )
+
         record = self._store.save(
             record.evolve(
                 status=status,
@@ -352,10 +374,23 @@ class PublishGateway:
             alert=alert,
         )
 
-    def _duplicate_outcome(self, unified_post_id: str) -> DispatchOutcome:
+    def _duplicate_outcome(self, unified_post_id: str, platform: str) -> DispatchOutcome:
         record = self._store.get(unified_post_id)
-        if record is None:  # pragma: no cover - claim 失败必然有记录
-            raise AdapterNotRegistered(f"claim 失败但记录缺失：{unified_post_id}")
+        if record is None:
+            # 语义上不该出现（claim 失败必有记录），但这里不抛异常：
+            # 让调用方拿到可读的失败结局，而不是一个误导性的 AdapterNotRegistered。
+            return DispatchOutcome(
+                job_id="",
+                unified_post_id=unified_post_id,
+                status=PublishJobStatus.FAILED,
+                result=PublishResult(
+                    ok=False,
+                    status="failed",
+                    error_message=f"claim 失败但记录缺失：{unified_post_id}",
+                ),
+                duplicate=True,
+                alert="发布记录占位失败且找不到记录，请核对存储层",
+            )
         return self._outcome(record, duplicate=True)
 
     def _settle(

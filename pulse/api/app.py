@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -50,6 +51,21 @@ class PostRegistry:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+#: 管理员 actor 白名单（逗号分隔）。**只认服务端配置，不认请求体自报**：
+#: 之前 `is_admin` 直接取自 body，任何本机脚本都能自封管理员绕过合规硬拦截。
+ADMIN_ACTORS_ENV = "PULSE_ADMIN_ACTORS"
+
+
+def is_admin_actor(actor: str) -> bool:
+    """该 actor 是否在服务端配置的管理员白名单里（未配置则没人有管理员权限）。"""
+
+    name = str(actor or "").strip()
+    if not name:
+        return False
+    configured = os.environ.get(ADMIN_ACTORS_ENV, "")
+    return name in {part.strip() for part in configured.split(",") if part.strip()}
 
 
 @dataclass
@@ -280,7 +296,8 @@ class ApiApp:
         who = str(body.get("actor") or actor or "").strip()
         diff = body.get("diff")
         brand_guide_changed = bool(body.get("brand_guide_changed", False))
-        is_admin = bool(body.get("is_admin", False))
+        # 管理员权限只来自服务端白名单：请求体里的 is_admin 一律忽略（A6 审计 F-13）。
+        is_admin = is_admin_actor(who)
 
         if action == "submit":
             return ApiResponse(200, self.approvals.submit(variant_id, actor=who, now=self.clock()))
@@ -577,8 +594,12 @@ class ApiApp:
         suspended = 0
         if self.dispatcher is not None:
             try:
-                result = self.dispatcher.suspend_account(account_id, reason="凭据已吊销")
-                suspended = int(getattr(result, "suspended", 0) or 0)
+                # 熔断需要**目标状态**（paused/revoked）；漏传会 TypeError 并被吞掉，
+                # 账号待发任务不会挂起（A6 审计 F-14）。
+                result = self.dispatcher.suspend_account(
+                    account_id, "paused", reason="凭据已吊销"
+                )
+                suspended = int(getattr(result, "cancelled_jobs", 0) or 0)
             except Exception:  # noqa: BLE001 - 熔断失败不影响吊销结论，但要留痕
                 suspended = -1
         return ApiResponse(

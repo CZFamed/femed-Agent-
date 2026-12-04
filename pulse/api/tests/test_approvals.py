@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pulse.api.app import ADMIN_ACTORS_ENV
 from pulse.services.compliance import MediaView, VariantView
 from pulse.services.media.review import PublishAuditLedger, PublishReviewGate
 from pulse.shared.models import MediaItem
@@ -99,7 +100,11 @@ def test_reject_and_needs_revision_set_status(app, created):
     assert rejected.body["approval"]["diff"]["hashtags"] == ["老标签", "新标签"]
 
 
-def test_compliance_block_prevents_approval_but_admin_can_override(app, created, compliance):
+def test_compliance_block_prevents_approval_but_admin_can_override(
+    app, created, compliance, monkeypatch
+):
+    # 管理员权限只认服务端白名单，请求体里的 is_admin 不再生效
+    monkeypatch.setenv(ADMIN_ACTORS_ENV, "admin")
     variant_id = _variant_id(created)
     variant = app.content.store.get_variant(variant_id)
     compliance.check(
@@ -238,7 +243,10 @@ def test_approval_runs_compliance_check_on_attached_media(app, created):
     assert refused.body["error"]["details"]["blocking"] == ["copyright.license_pending"]
 
 
-def test_customer_document_asset_blocks_approval_and_lands_in_ledger(app, created, tmp_path):
+def test_customer_document_asset_blocks_approval_and_lands_in_ledger(
+    app, created, tmp_path, monkeypatch
+):
+    monkeypatch.setenv(ADMIN_ACTORS_ENV, "admin")
     variant_id = _variant_id(created)
     ledger = PublishAuditLedger(tmp_path / "publish_review.sqlite3")
     gate = PublishReviewGate(ledger)
@@ -267,6 +275,36 @@ def test_customer_document_asset_blocks_approval_and_lands_in_ledger(app, create
     rows = ledger.history(variant_id=variant_id)
     assert rows and rows[0]["file_name"] == "order-label.jpg"
     assert rows[0]["decision"] == "block"
+
+
+def test_body_declared_admin_is_ignored_without_server_whitelist(
+    app, created, compliance, monkeypatch
+):
+    """请求体自报 `is_admin` 不能绕过合规硬拦截（A6 审计 F-13）。"""
+
+    monkeypatch.delenv(ADMIN_ACTORS_ENV, raising=False)
+    variant_id = _variant_id(created)
+    compliance.check(
+        VariantView(
+            variant_id=variant_id,
+            platform="linkedin",
+            text="x" * 700,
+            hashtags=("#casting", "#foundry", "#machining"),
+            media=(MediaView(license_status="pending"),),
+        )
+    )
+    app.handle(
+        "PATCH", f"/api/v1/variants/{variant_id}/status", body={"action": "submit", "actor": "ops"}
+    )
+
+    response = app.handle(
+        "PATCH",
+        f"/api/v1/variants/{variant_id}/status",
+        body={"action": "approve", "actor": "ops", "is_admin": True},
+    )
+
+    assert response.status == 403
+    assert "合规硬拦截" in response.body["error"]["message"]
 
 
 def test_third_party_mark_warning_does_not_block_approval(app, created, tmp_path):

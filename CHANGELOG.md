@@ -1,3 +1,21 @@
+## [1.23.32] — 2026-12-04
+
+### 问题
+- 调度器对在飞任务先投递、后校验：重排/立即发布遇到 `publishing` 排期必然抛 `InvalidTransition`，但新消息已经进队列，可能双发（A6 审计 F-01/F-02）。
+- 配额 `reserve()` 在限流检查之前扣减且没有退回入口：冷却期点"发布"会把 YouTube 每日配额白烧光；队列提交失败还会留下永不消费的 `queued` 孤儿（F-03/F-11）。
+- `mark_dispatching` 读改写无 CAS：同一任务的两条 dispatch 消息（重投/visibility_timeout）能同时通过，同帖双发（F-04）。
+- 发布网关 `claim()` 对已存在 `unified_post_id` 恒返回 False 且没有重开入口，可重试错误（429/5xx）实际永不重发；`attempts` 从不递增，退避与 `max_attempts` 形同虚设；异步回执轮询遇可重试错误落 `retrying` 后再无收敛入口（F-06/F-07）。
+- 审批接口的 `is_admin` 直接取自请求体，本机任意脚本可自封管理员绕过合规硬拦截；吊销凭据调 `suspend_account()` 漏传必填 `status`，`TypeError` 被吞后返回 `suspended_jobs=-1`，账号待发任务不熔断（F-13/F-14）。
+
+### 改动
+- `pulse/services/scheduler/dispatcher.py`：重排/立即发布先做在飞快照（`_reject_if_in_flight`），在飞任务直接 `InvalidSchedule`，不再先投后炸；新增 `_preflight`/`_refund`/`_submit_guarded`，限流拒绝、重复 claim、队列提交失败都会退回预扣配额，提交失败的任务落 `failed` 而不是孤儿 `queued`；`mark_dispatching` 改为 CAS（`JobStore.claim_dispatch`），状态不在 `queued/retrying` 时返回 None。
+- `pulse/services/scheduler/quota.py` 新增 `QuotaLedger.refund()`；`pulse/services/scheduler/store.py` 新增 `JobStore.claim_dispatch()`；`pulse/services/scheduler/tasks.py` 抢不到 CAS 的重复消息直接跳过、不再调网关。
+- `pulse/services/publish/store.py` 新增 `PublishStore.reopen_retry()`：只有状态 `retrying` 且已过退避窗口才重开（attempts+1），窗口内重投仍按幂等跳过；`pulse/services/publish/gateway.py` 用它真正重发，`finalize()` 遇到可重试错误保持 `pending_finalize` 等下一轮，而不是落入永久短路。
+- `pulse/api/app.py`：管理员改由服务端白名单 `PULSE_ADMIN_ACTORS`（`is_admin_actor()`）判定，请求体里的 `is_admin` 一律忽略；吊销凭据显式传 `status="paused"` 并以 `cancelled_jobs` 作为 `suspended_jobs`。
+- 新增 12 项回归测试：`pulse/services/scheduler/tests/test_p0_hardening.py` 6 项、`pulse/services/publish/tests/test_retry_reopen.py` 4 项、`pulse/api/tests/test_approvals.py` 1 项、`pulse/api/tests/test_endpoints.py` 1 项。
+
+### 验证
+- 全仓 **1012 项全绿、0 xfail**（1.23.31 为 1000）。
 ## [1.23.31] — 2026-12-04
 
 ### 问题

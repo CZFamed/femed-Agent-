@@ -293,6 +293,30 @@ class QuotaLedger:
             )
         return decision
 
+    def refund(
+        self,
+        account_id: str,
+        platform: str,
+        config: Mapping[str, Any] | None = None,
+        *,
+        cost: float,
+        now: datetime,
+    ) -> float:
+        """把 `reserve()` 预扣的配额退回（投递失败/被判重复时调用）。
+
+        返回退回后该窗口的已用配额。退到 0 时删掉槽位，避免台账留下无意义的 0。
+        """
+
+        policy = self.policy_for(config)
+        key, _ = self.window_key(policy, now)
+        slot = (account_id, str(platform), key)
+        used = max(0.0, self._usage.get(slot, 0.0) - float(cost))
+        if used > 0.0:
+            self._usage[slot] = used
+        else:
+            self._usage.pop(slot, None)
+        return used
+
     def reset(self, account_id: str | None = None) -> None:
         """清空台账（运维/测试用）。"""
 

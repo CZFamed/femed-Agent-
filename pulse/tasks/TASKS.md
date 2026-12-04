@@ -8,7 +8,7 @@
 
 ## 当前状态（2026-12-04 按代码核实）
 
-**产品版本 V1.23.31｜接口契约 v1.1｜媒体库契约 v1.7.3｜全仓 1000 项全绿（0 xfail）。**
+**产品版本 V1.23.32｜接口契约 v1.1｜媒体库契约 v1.7.3｜全仓 1012 项全绿（0 xfail）。**
 （`v1.17.0` 新增 A1/A3；`v1.17.1` 交付 A6 独立验证；`v1.17.2` 修掉 F-1/F-2/F-3/F-5；
 `v1.18.0` 交付 A4 合规与治理域；`v1.23.27`–`v1.23.30` 的安全加固与修复逐条见 `CHANGELOG.md`。）
 （标签漂移已于 2026-09-17 处理完毕：补打 `v1.14.0`–`v1.15.2` 四个带注释标签并推送，见文末「版本管理」。）
@@ -16,17 +16,17 @@
 | 域 | 计划波次 | 状态 | 依据 |
 | --- | --- | --- | --- |
 | W0 契约与治理 | Root | **DONE** | 契约 v1.1、`AGENTS.md`、协同方案、派工单、基线测试 |
-| A2 发布网关 | W1 | **DONE** | `pulse/services/publish/`（80 项单测），见「W1 执行记录」 |
+| A2 发布网关 | W1 | **DONE** | `pulse/services/publish/`（84 项单测），见「W1 执行记录」 |
 | 媒体资产域 + 控制台 | **计划外**（2026-09-11 新增） | **DONE** | `pulse/services/media/`（251 项）+ `pulse/console/`（187 项） |
 | A1 内容生产 | W1 | **DONE**（2026-09-22） | `pulse/services/content/`（**87 项单测**）：brief 解析、平台 Prompt 模板、标签白名单、素材选用器、模型路由 + token 熔断、Variant 派生、双语短文、固定文案桩。**由 root 直接实现**，原因见下方「W1 重启记录」 |
-| A3 调度与账号 | W1 | **DONE**（2026-09-22） | `pulse/services/scheduler/`（**138 项**）+ `pulse/services/identity/`（**63 项**）：eager 可测的 Celery 接线、延迟投递、限流与配额预检、best-time、账号与凭据、Token 脱敏、停用熔断。子 agent `a3_scheduler` 交付，root 独立复核 |
+| A3 调度与账号 | W1 | **DONE**（2026-09-22） | `pulse/services/scheduler/`（**144 项**）+ `pulse/services/identity/`（**63 项**）：eager 可测的 Celery 接线、延迟投递、限流与配额预检、best-time、账号与凭据、Token 脱敏、停用熔断。子 agent `a3_scheduler` 交付，root 独立复核 |
 | A4 合规与治理 | W2 | **DONE**（2026-09-22） | `pulse/services/compliance/`（**39 项**）：规则引擎、版权、敏感词（外置词表）、平台质量规则、**制裁与出口管制筛查**、block/warn 与豁免留痕、`ComplianceInfo` 闸门、FR-4 三条件、素材复核标记。**由 root 直接实现**（6 个 A4 实例均未收到任务正文） |
-| A5 接口层与审批台 | W2 | **DONE**（2026-09-22） | `pulse/api/`（**57 项**）：契约 §7 的 11 个端点、审批工作流（含 diff 留痕与三条件强制单条复核）、半自动导出入口、看板（询盘口径）、统一错误体、Host/Origin 守卫。**由 root 直接实现**（3 个 A5 实例均未收到任务正文） |
+| A5 接口层与审批台 | W2 | **DONE**（2026-09-22） | `pulse/api/`（**59 项**）：契约 §7 的 11 个端点、审批工作流（含 diff 留痕与三条件强制单条复核）、半自动导出入口、看板（询盘口径）、统一错误体、Host/Origin 守卫。**由 root 直接实现**（3 个 A5 实例均未收到任务正文） |
 | A6 独立验证 | W2 | **DONE**（2026-09-22） | `pulse/tests/`（**68 项，0 xfail**）：契约一致性、端到端集成、风控与幂等演练、生成质量回归框架。子 agent `a6_verifier` 交付，root 复核 |
 
-**各域测试分布（2026-12-04 实测）**：shared 30 ｜ publish 80 ｜ media 251 ｜ console 187 ｜
-content 87 ｜ scheduler 138 ｜ identity 63 ｜ compliance 39 ｜ api 57 = **932**；
-跨域验证（A6）`pulse/tests/` **68** → **全仓 1000 项，0 xfail**。
+**各域测试分布（2026-12-04 实测）**：shared 30 ｜ publish 84 ｜ media 251 ｜ console 187 ｜
+content 87 ｜ scheduler 144 ｜ identity 63 ｜ compliance 39 ｜ api 59 = **944**；
+跨域验证（A6）`pulse/tests/` **68** → **全仓 1012 项，0 xfail**。
 
 **W2 全部交付（2026-09-22）**：A4 合规域、A5 接口层与审批台、A6 独立验证**三个域都已交付**，
 六个门禁复跑通过。A4/A5 由 **root 直接实现**（子 agent 投递失败累计 6 例：A4 ×3、A5 ×3，

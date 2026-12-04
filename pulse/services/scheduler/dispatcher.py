@@ -41,6 +41,7 @@ from pulse.services.scheduler.quota import QuotaDecision, QuotaLedger
 from pulse.services.scheduler.queue import TaskQueue, TaskSubmission
 from pulse.services.scheduler.ratelimit import RateDecision, RateLimiter, rate_key
 from pulse.services.scheduler.store import (
+    IN_FLIGHT_JOB_STATUSES,
     JobStore,
     PublishJobRecord,
     ScheduleRecord,
@@ -327,23 +328,10 @@ class Dispatcher:
 
         if force:
             notes.append("管理员强制投递：跳过配额与限流预检")
+            decision = None
+            rate = None
         else:
-            decision = self._quota.reserve(
-                account.id, str(account.platform), account.quota_config, now=moment
-            )
-            if not decision.allowed:
-                self.log.warning("配额预检未通过 %s：%s", account.id, decision.reason)
-                raise QuotaExceeded(
-                    decision.reason,
-                    decision=decision,
-                    retry_after_s=decision.resets_in_s,
-                )
-
-            limiter = self._limiter_for(account)
-            rate = limiter.acquire(rate_key(account.id, str(account.platform)), now=moment)
-            if not rate.allowed:
-                self.log.warning("限流未通过 %s：%s", account.id, rate.reason)
-                raise RateLimitExceeded(rate.reason, retry_after_s=rate.retry_after_s)
+            decision, rate = self._preflight(account, moment)
 
         if existing is not None:
             key = existing.unified_post_id
@@ -370,6 +358,7 @@ class Dispatcher:
             updated_at=moment,
         )
         if not self._jobs.claim(job):
+            self._refund(account, decision, moment)
             return PlanOutcome(
                 action="enqueue",
                 schedule_id=schedule.id,
@@ -379,14 +368,27 @@ class Dispatcher:
                 rate=rate,
                 reason=(
                     f"unified_post_id {key} 已存在发布任务，"
-                    "跳过重复投递（唯一索引命中）"
+                    "跳过重复投递（唯一索引命中；已退回本次预扣配额）"
                 ),
             )
 
-        if immediate:
-            submission = self._submit_dispatch(job, countdown=0.0)
-        else:
-            submission = self._submit_dispatch(job, eta=schedule.scheduled_at)
+        try:
+            if immediate:
+                submission = self._submit_dispatch(job, countdown=0.0)
+            else:
+                submission = self._submit_dispatch(job, eta=schedule.scheduled_at)
+        except Exception as exc:
+            # 队列提交失败必须补偿：退回配额，并把任务落成 failed，
+            # 否则会留下一个永远不会被消费的 queued 孤儿（A6 审计 F-11）。
+            self._refund(account, decision, moment)
+            self._jobs.save(
+                job.evolve(
+                    status=PublishJobStatus.FAILED,
+                    error_message=f"队列投递失败：{type(exc).__name__}",
+                    updated_at=moment,
+                )
+            )
+            raise
 
         job = self._jobs.save(job.evolve(task_id=submission.task_id, updated_at=moment))
         schedule = self._set_schedule_status(schedule, ScheduleStatus.SCHEDULED, moment)
@@ -430,6 +432,9 @@ class Dispatcher:
                 f"排期 {schedule.id} 已是终态 {schedule.status_value.value}，不能重排"
             )
 
+        # 在飞任务先投后改状态必然撞非法迁移，且可能让同一条内容被投递两次：
+        # 必须**先**拒绝，再碰队列（A6 审计 F-9）。
+        self._reject_if_in_flight(schedule, action="重排")
         account = self._require_active_account(schedule.account_id, suspend=True)
         resolved_at, reason = self._resolve_time(
             account, scheduled_at=scheduled_at, at_best_time=at_best_time, now=moment
@@ -464,7 +469,7 @@ class Dispatcher:
                 reason=f"原任务不存在或已终结，按新时间重新入队；{outcome.reason}",
             )
 
-        submission = self._submit_dispatch(job, eta=resolved_at)
+        submission = self._submit_guarded(job, moment, eta=resolved_at)
         job = self._jobs.save(
             job.evolve(task_id=submission.task_id, next_retry_at=None, updated_at=moment)
         )
@@ -506,6 +511,7 @@ class Dispatcher:
                 f"排期 {schedule.id} 已是终态 {schedule.status_value.value}，不能立即发布"
             )
 
+        self._reject_if_in_flight(schedule, action="立即发布")
         job = self._jobs.get_by_schedule(schedule.id)
         if job is None or job.is_terminal:
             return self.enqueue_schedule(
@@ -517,11 +523,13 @@ class Dispatcher:
             )
 
         self._require_active_account(schedule.account_id, suspend=True)
+        # 配额与限流在 `enqueue_schedule` 已经预检并扣减（同一 unified_post_id
+        # 不重复扣）；这里再 acquire 一次会让"排期后立即发布"立刻撞上自己的冷却窗口。
         revoked = 0
         if schedule.task_id and self._queue.cancel(schedule.task_id):
             revoked += 1
 
-        submission = self._submit_dispatch(job, countdown=0.0)
+        submission = self._submit_guarded(job, moment, countdown=0.0)
         job = self._jobs.save(job.evolve(task_id=submission.task_id, updated_at=moment))
         schedule = self._set_schedule_status(schedule, ScheduleStatus.SCHEDULED, moment)
         schedule = self._schedules.save(schedule.evolve(task_id=submission.task_id))
@@ -595,19 +603,25 @@ class Dispatcher:
 
     def mark_dispatching(
         self, job_id: str, *, now: datetime | None = None
-    ) -> PublishJobRecord:
-        """把任务置为 `dispatching` 并记一次尝试（投递前置动作）。"""
+    ) -> PublishJobRecord | None:
+        """把任务置为 `dispatching` 并记一次尝试（投递前置动作）。
+
+        用存储层的 CAS（`claim_dispatch`）而不是"读-改-写"：
+        同一 job 的两条 dispatch 消息（重投/双击/visibility_timeout 重投）里只有
+        第一条能抢到，后到的返回 None，调用方必须跳过投递（A6 审计 F-12）。
+        """
 
         moment = now or self._now()
         job = self._require_job(job_id)
-        st.assert_job_transition(job.status_value, PublishJobStatus.DISPATCHING)
-        return self._jobs.save(
-            job.evolve(
-                status=PublishJobStatus.DISPATCHING,
-                attempts=job.attempts + 1,
-                updated_at=moment,
+        if job.status_value not in (PublishJobStatus.QUEUED, PublishJobStatus.RETRYING):
+            self.log.warning(
+                "重复的 dispatch 消息已忽略 job=%s status=%s",
+                job.id,
+                job.status_value.value,
             )
-        )
+            return None
+        st.assert_job_transition(job.status_value, PublishJobStatus.DISPATCHING)
+        return self._jobs.claim_dispatch(job.id, now=moment)
 
     def apply_publish_result(
         self,
@@ -970,6 +984,81 @@ class Dispatcher:
         return self._queue.submit(
             TASK_PUBLISH_DISPATCH, job.id, job.unified_post_id, eta=eta, countdown=countdown
         )
+
+    def _submit_guarded(
+        self,
+        job: PublishJobRecord,
+        moment: datetime,
+        *,
+        eta: datetime | None = None,
+        countdown: float | None = None,
+    ) -> TaskSubmission:
+        """投递编排消息；失败时把任务落成 `failed`，避免留下幽灵 `queued`。"""
+
+        try:
+            return self._submit_dispatch(job, eta=eta, countdown=countdown)
+        except Exception as exc:
+            self._jobs.save(
+                job.evolve(
+                    status=PublishJobStatus.FAILED,
+                    error_message=f"队列投递失败：{type(exc).__name__}",
+                    updated_at=moment,
+                )
+            )
+            raise
+
+    def _preflight(
+        self, account: AccountView, moment: datetime
+    ) -> tuple[QuotaDecision | None, RateDecision | None]:
+        """配额 + 限流的统一预检；限流拒绝时**退回已扣的配额**（A6 审计 F-10）。"""
+
+        decision = self._quota.reserve(
+            account.id, str(account.platform), account.quota_config, now=moment
+        )
+        if not decision.allowed:
+            self.log.warning("配额预检未通过 %s：%s", account.id, decision.reason)
+            raise QuotaExceeded(
+                decision.reason,
+                decision=decision,
+                retry_after_s=decision.resets_in_s,
+            )
+
+        limiter = self._limiter_for(account)
+        rate = limiter.acquire(rate_key(account.id, str(account.platform)), now=moment)
+        if not rate.allowed:
+            self.log.warning("限流未通过 %s：%s", account.id, rate.reason)
+            self._refund(account, decision, moment)
+            raise RateLimitExceeded(rate.reason, retry_after_s=rate.retry_after_s)
+        return decision, rate
+
+    def _refund(
+        self, account: AccountView, decision: QuotaDecision | None, moment: datetime
+    ) -> None:
+        """退回一次 `reserve()` 预扣的配额（未扣过则不动）。"""
+
+        if decision is None or not decision.allowed or decision.limit is None:
+            return
+        self._quota.refund(
+            account.id,
+            str(account.platform),
+            account.quota_config,
+            cost=decision.cost,
+            now=moment,
+        )
+
+    def _reject_if_in_flight(self, schedule: ScheduleRecord, *, action: str) -> None:
+        """在飞任务不允许重排/立即发布：先投后改状态必然非法，且可能双发。"""
+
+        job = self._jobs.get_by_schedule(schedule.id)
+        in_flight = schedule.status_value is ScheduleStatus.PUBLISHING or (
+            job is not None and job.status_value in IN_FLIGHT_JOB_STATUSES
+        )
+        if in_flight:
+            status = job.status_value.value if job is not None else schedule.status_value.value
+            raise InvalidSchedule(
+                f"排期 {schedule.id} 的任务正在投递/发布中（{status}），不能{action}；"
+                "请等它收敛，或先取消后再重排"
+            )
 
     def _set_schedule_status(
         self, schedule: ScheduleRecord, target: ScheduleStatus, moment: datetime

@@ -271,6 +271,39 @@ def test_10_delete_credential_revokes_and_suspends(app, identity, clock):
     assert identity.get_account("acct_li_01").status_value.value == "paused"
 
 
+def test_10b_delete_credential_cancels_pending_jobs(app, dispatcher, identity, clock):
+    """吊销凭据必须真的熔断待发任务（A6 审计 F-14：漏传 status 时 TypeError 被吞）。"""
+
+    from datetime import timedelta
+
+    from pulse.services.identity.credentials import TokenSet
+
+    identity.store_tokens(
+        "acct_li_01",
+        tokens=TokenSet(
+            access_token="access-placeholder",
+            refresh_token="refresh-placeholder",
+            expires_at=clock() + timedelta(days=30),
+            refresh_expires_at=clock() + timedelta(days=90),
+        ),
+        reauthorize=True,
+    )
+    schedule = dispatcher.create_schedule(
+        variant_id="var_cred_001",
+        account_id="acct_li_01",
+        scheduled_at=clock() + timedelta(hours=2),
+    )
+    dispatcher.enqueue_schedule(schedule.id)
+
+    response = app.handle(
+        "DELETE", "/api/v1/accounts/acct_li_01/credential", body={"actor": "admin"}
+    )
+
+    assert response.status == 200
+    assert response.body["suspended_jobs"] == 1
+    assert dispatcher.jobs.get_by_schedule(schedule.id).status_value.value == "cancelled"
+
+
 def test_11_post_compliance_screen(app):
     response = app.handle(
         "POST", "/api/v1/compliance/screen", body={"subject": "Haas Automation", "checked_by": "ops"}

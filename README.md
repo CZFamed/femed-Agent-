@@ -1,6 +1,6 @@
 # Pulse — 海外社媒内容 Agent（B2B 工业铸件出海）
 
-**当前版本：V1.23.31**（接口契约 v1.1 / 媒体库契约 v1.7.3）
+**当前版本：V1.23.32**（接口契约 v1.1 / 媒体库契约 v1.7.3）
 
 为**菲美得**构建的多平台社媒内容生成与自动发布 Agent。业务基线是 B2B 工业铸件出海：
 客户为**无自有铸造厂的海外机床整机厂**（印度为主，美国 / 台湾次之），
@@ -14,7 +14,7 @@
 
 | 项 | 取值 | 真源 |
 | --- | --- | --- |
-| 产品版本 | **1.23.31** | `pyproject.toml` + `pulse.__version__` |
+| 产品版本 | **1.23.32** | `pyproject.toml` + `pulse.__version__` |
 | 接口契约版本 | **1.1**（冻结） | `pulse.shared.CONTRACT_VERSION` |
 | 媒体库契约版本 | **1.7.3**（冻结） | `pulse/contracts/MEDIA_LIBRARY.md` |
 | 版本策略 | 语义化版本 `MAJOR.MINOR.PATCH` | 见 §5 |
@@ -22,7 +22,7 @@
 
 ```powershell
 & ".venv\Scripts\python.exe" -c "import pulse; print(pulse.__version__, pulse.__contract_version__)"
-# 1.23.31 1.1
+# 1.23.32 1.1
 ```
 
 ---
@@ -95,17 +95,17 @@ uv pip install --python "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe
 | --- | --- |
 | `pulse/contracts/` | 工程接口契约（冻结，只读） |
 | `pulse/shared/` | 跨域共用类型与契约基线测试 |
-| `pulse/services/publish/` | 发布网关域（**已交付**，80 项单测） |
+| `pulse/services/publish/` | 发布网关域（**已交付**，84 项单测） |
 | `pulse/services/media/` | 媒体资产域：素材入库 / 查重 / 召回 / 导出 / 按平台短文（**已交付**，251 项单测） |
 | `pulse/console/` | 素材库图形化控制台 + 审批台（**已交付**，187 项单测） |
 | `pulse/services/content/` | A1 内容生产域（**已交付**，87 项单测） |
-| `pulse/services/scheduler/`、`pulse/services/identity/` | A3 调度与账号域（**已交付**，138 + 63 项单测） |
+| `pulse/services/scheduler/`、`pulse/services/identity/` | A3 调度与账号域（**已交付**，144 + 63 项单测） |
 | `pulse/services/compliance/` | A4 合规与治理域（**已交付**，39 项单测） |
-| `pulse/api/` | A5 接口层与审批台（**已交付**，57 项单测） |
+| `pulse/api/` | A5 接口层与审批台（**已交付**，59 项单测） |
 | `pulse/tests/` | A6 跨域契约 / 集成 / 风控验证（**已交付**，68 项） |
 | `pulse/docs/`、`pulse/tasks/` | 治理文档与任务板 |
 
-各目录的数字为 2026-12-04 实测（`pytest --collect-only -q` 汇总，全仓 1000 项）；
+各目录的数字为 2026-12-04 实测（`pytest --collect-only -q` 汇总，全仓 1012 项）；
 它们会随测试增加而变，**版本号与契约版本**以 §1 的"真源"为准，不要以本文档为准。
 
 ### 3.1 仓库边界

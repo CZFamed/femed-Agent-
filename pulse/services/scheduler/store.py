@@ -222,6 +222,13 @@ class JobStore(Protocol):
     def claim(self, record: PublishJobRecord) -> bool:
         """按 `unified_post_id` 唯一索引占位；已存在返回 False。"""
 
+    def claim_dispatch(self, job_id: str, *, now: datetime) -> PublishJobRecord | None:
+        """原子地把任务从 `queued`/`retrying` 置为 `dispatching`（CAS）。
+
+        返回 None 表示任务不存在、已终结或已被另一个 worker 抢占——
+        调用方必须**跳过本次投递**（队列重投/重复消费的幂等防线）。
+        """
+
     def get(self, job_id: str) -> PublishJobRecord | None:
         """按 job_id 取任务。"""
 
@@ -306,6 +313,24 @@ class InMemoryJobStore:
         if record.schedule_id:
             self._by_schedule[record.schedule_id] = record.id
         return True
+
+    def claim_dispatch(self, job_id: str, *, now: datetime) -> PublishJobRecord | None:
+        """CAS：只有仍处于待投递状态的任务才能进入 `dispatching`。
+
+        同一 job 的两条 dispatch 消息（重投、双击、visibility_timeout 重投）里，
+        只有第一条能抢到；后到的直接返回 None，由调用方跳过。
+        """
+
+        record = self._rows.get(job_id)
+        if record is None or record.status_value not in PENDING_JOB_STATUSES:
+            return None
+        updated = record.evolve(
+            status=PublishJobStatus.DISPATCHING,
+            attempts=record.attempts + 1,
+            updated_at=now,
+        )
+        self._rows[job_id] = updated
+        return updated
 
     def get(self, job_id: str) -> PublishJobRecord | None:
         return self._rows.get(job_id)
