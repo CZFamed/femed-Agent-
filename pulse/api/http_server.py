@@ -37,6 +37,43 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 _INLINE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
+#: 想监听非本机地址（0.0.0.0 / 局域网 IP）时必须显式打开这个开关。
+#: 默认拒绝：这两个服务是给本机浏览器用的，误绑到 0.0.0.0 等于把素材库、
+#: 审批台和磁盘路径暴露给整个局域网。
+REMOTE_BIND_OPT_IN = "PULSE_ALLOW_REMOTE_BIND"
+
+
+def is_loopback_bind(host: str) -> bool:
+    """``host`` 是否只指本机：回环名、``127.0.0.0/8`` 或 ``::1``。"""
+    text = str(host or "").strip().lower()
+    if not text:
+        return False
+    if text in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(text.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def ensure_local_bind(host: str) -> None:
+    """只允许绑到本机地址；绑 ``0.0.0.0`` 之类必须显式 opt-in。
+
+    这是"绑定"层的闸门，和请求层的 ``host_allowed()`` 互补：前者防误暴露，
+    后者防别人借 DNS 重绑定读本机服务。
+    """
+    if is_loopback_bind(host):
+        return
+    import os
+
+    if str(os.environ.get(REMOTE_BIND_OPT_IN) or "").strip() == "1":
+        return
+    raise ValueError(
+        f"拒绝监听 {host!r}：这两个服务只应绑定本机地址（127.0.0.1 / ::1）。"
+        f"确实要对局域网开放，请设置 {REMOTE_BIND_OPT_IN}=1，"
+        "并自行确认防火墙与访问控制。"
+    )
+
 
 def split_host_port(value: str) -> tuple[str, str]:
     """把 ``Host`` / ``Origin`` 里的 ``host[:port]`` 拆开，兼容 IPv6 方括号写法。"""
@@ -353,6 +390,7 @@ class PulseHttpServer:
             (PulseRequestHandler,),
             {"app": app, "default_actor": actor},
         )
+        ensure_local_bind(host)
         self._server = ThreadingHTTPServer((host, port), handler)
         self._server.log = lambda message: _log(message)  # type: ignore[attr-defined]
         self._thread: threading.Thread | None = None

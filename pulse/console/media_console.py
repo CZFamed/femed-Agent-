@@ -41,6 +41,7 @@ import json
 import os
 import re
 import secrets
+import threading
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +50,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from pulse import __version__
-from pulse.api.http_server import ApiRouteMixin
+from pulse.api.http_server import ApiRouteMixin, ensure_local_bind
 from pulse.services.media.catalog import MediaAsset, load_catalog, parse_front_matter
 from pulse.services.media.categories import (
     CategoryCatalog,
@@ -1213,6 +1214,10 @@ class MediaConsoleApp:
         self.registry = MediaRegistry(registry_path or self.rag_root / DEFAULT_REGISTRY_NAME)
         self.ledger = RecallLedger(ledger_path)
         self.policy = RecallPolicy(self.ledger, self.config)
+        #: 控制台是 ThreadingHTTPServer，同一个 app 会被多个请求线程同时用。
+        #: 下面这几样是"读-改-写"的共享状态：素材清单缓存、品类目录、视觉识别凭据。
+        #: 一把可重入锁足够——临界区都很短，只有重扫描述目录时稍长。
+        self._state_lock = threading.RLock()
         # 描述器：优先视觉模型；未配置或调用失败时退回基础信息描述
         root = Path(env_root) if env_root else None
         #: 可选品类目录：来自 RAG 库现有目录，决定下拉框与模型的可选范围
@@ -1265,17 +1270,18 @@ class MediaConsoleApp:
         - 普通调用：直接用缓存，按 asset_id 找图从 0.7 秒降到 0 毫秒；
         - ``fresh=True``：先比目录指纹，真有新增/删除才重扫（/api/state 用）。
         """
-        if self._assets_cache is None:
-            self._assets_cache = load_catalog(
-                self.rag_root, self.registry, brand=self.config.brand
-            )
-            self._assets_signature = self._catalog_signature()
-        elif fresh and self._catalog_signature() != self._assets_signature:
-            self._assets_cache = load_catalog(
-                self.rag_root, self.registry, brand=self.config.brand
-            )
-            self._assets_signature = self._catalog_signature()
-        return list(self._assets_cache)
+        with self._state_lock:
+            if self._assets_cache is None:
+                self._assets_cache = load_catalog(
+                    self.rag_root, self.registry, brand=self.config.brand
+                )
+                self._assets_signature = self._catalog_signature()
+            elif fresh and self._catalog_signature() != self._assets_signature:
+                self._assets_cache = load_catalog(
+                    self.rag_root, self.registry, brand=self.config.brand
+                )
+                self._assets_signature = self._catalog_signature()
+            return list(self._assets_cache)
 
     def _catalog_signature(self) -> tuple[int, ...]:
         """描述目录的指纹：目录修改时间（新增/删除文件会变），编辑内容走 refresh_catalog。"""
@@ -1295,7 +1301,8 @@ class MediaConsoleApp:
 
     @property
     def catalog(self) -> CategoryCatalog:
-        return self._catalog
+        with self._state_lock:
+            return self._catalog
 
     def _resolve_export_root(self, root: Path | None) -> Path:
         """导出目录：优先 PULSE_EXPORT_DIR，否则放在素材库旁边的"Pulse导出"。"""
@@ -1308,9 +1315,10 @@ class MediaConsoleApp:
 
     def refresh_catalog(self) -> CategoryCatalog:
         """重新扫描品类目录（入库后调用，让下拉框跟上新目录）。"""
-        self._catalog = load_categories(self.rag_root)
-        self._assets_cache = None
-        return self._catalog
+        with self._state_lock:
+            self._catalog = load_categories(self.rag_root)
+            self._assets_cache = None
+            return self._catalog
 
     def state(self, *, now: datetime | None = None) -> dict[str, Any]:
         """素材清单 + 容量报告（含每张图的冷却状态）。"""
@@ -1514,40 +1522,44 @@ class MediaConsoleApp:
         self, *, file_name: str, data: bytes, process: str, sub_process: str
     ) -> str:
         """识别成功后签发一次性凭据，供随后的入库请求证明"这张图已识别"。"""
-        self._purge_expired_tickets()
-        token = secrets.token_urlsafe(24)
-        self._vision_tickets[token] = {
-            "content_hash": self._content_hash(data),
-            "file_name": file_name,
-            "process": process,
-            "sub_process": sub_process,
-            "issued_at": datetime.now(timezone.utc),
-        }
-        return token
+        with self._state_lock:
+            self._purge_expired_tickets()
+            token = secrets.token_urlsafe(24)
+            self._vision_tickets[token] = {
+                "content_hash": self._content_hash(data),
+                "file_name": file_name,
+                "process": process,
+                "sub_process": sub_process,
+                "issued_at": datetime.now(timezone.utc),
+            }
+            return token
 
     def _purge_expired_tickets(self) -> None:
-        now = datetime.now(timezone.utc)
-        expired = [
-            token
-            for token, record in self._vision_tickets.items()
-            if (now - record["issued_at"]).total_seconds() > VISION_TICKET_TTL_SECONDS
-        ]
-        for token in expired:
-            self._vision_tickets.pop(token, None)
+        """清掉过期的识别凭据；自带锁，可被任意请求线程调用。"""
+        with self._state_lock:
+            now = datetime.now(timezone.utc)
+            expired = [
+                token
+                for token, record in self._vision_tickets.items()
+                if (now - record["issued_at"]).total_seconds() > VISION_TICKET_TTL_SECONDS
+            ]
+            for token in expired:
+                self._vision_tickets.pop(token, None)
 
     def _assert_vision_ticket(
         self, ticket: str | None, data: bytes, *, process: str, sub_process: str
     ) -> None:
         key = (ticket or "").strip()
-        record = self._vision_tickets.get(key)
-        if record is None:
-            raise VisionRequiredError(
-                "这张图还没有完成视觉识别，不能入库。请等页面识别成功、"
-                "「上传并入库」按钮变亮后再提交。"
-            )
-        if (datetime.now(timezone.utc) - record["issued_at"]).total_seconds() > VISION_TICKET_TTL_SECONDS:
-            self._vision_tickets.pop(key, None)
-            raise VisionRequiredError("识别凭据已过期，请重新选择图片完成识别。")
+        with self._state_lock:
+            record = self._vision_tickets.get(key)
+            if record is None:
+                raise VisionRequiredError(
+                    "这张图还没有完成视觉识别，不能入库。请等页面识别成功、"
+                    "「上传并入库」按钮变亮后再提交。"
+                )
+            if (datetime.now(timezone.utc) - record["issued_at"]).total_seconds() > VISION_TICKET_TTL_SECONDS:
+                self._vision_tickets.pop(key, None)
+                raise VisionRequiredError("识别凭据已过期，请重新选择图片完成识别。")
         if record["content_hash"] != self._content_hash(data):
             raise VisionRequiredError(
                 "识别凭据与当前图片不一致（图片内容已变），请重新选择图片完成识别。"
@@ -2931,6 +2943,8 @@ def create_server(
     注意是"启动时建一次"而不是"每请求懒建"：handler 是每请求新建的，
     懒建会让每个请求拿到一份全新的内存状态（提交的草稿下一个请求就没了）。
     """
+    # 只允许绑本机：误绑 0.0.0.0 会把素材库和磁盘路径暴露给整个局域网
+    ensure_local_bind(host)
     console = pipeline if pipeline is not None else _default_pipeline_console()
     attrs: dict[str, Any] = {
         "app": app,

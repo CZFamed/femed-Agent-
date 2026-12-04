@@ -197,6 +197,17 @@ def test_shortcut_command_contains_target_and_name(tmp_path) -> None:
     assert "GetFolderPath('Desktop')" in command
 
 
+def test_shortcut_command_escapes_single_quotes(tmp_path) -> None:
+    """路径里带单引号不能让 PowerShell 字面量被截断（否则后半段成了命令）。"""
+    bat = tmp_path / "O'Brien" / "一键启动_素材库控制台.bat"
+    command = shortcut_powershell_command(target=bat, name="Pulse素材库")
+    assert "O''Brien" in command
+    assert "'O'Brien" not in command
+    # 名字同样要转义
+    tricky = shortcut_powershell_command(target=bat, name="老板's 控制台")
+    assert "老板''s 控制台.lnk" in tricky
+
+
 def test_create_desktop_shortcut_uses_runner(tmp_path) -> None:
     calls: list[list[str]] = []
     options: list[dict] = []

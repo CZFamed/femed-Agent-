@@ -1,3 +1,38 @@
+## [1.23.30] — 2026-12-04
+
+### 控制台共享状态加锁；服务拒绝误绑 0.0.0.0；快捷方式转义单引号；台账不再跟着工作目录跑
+
+**问题**
+
+- `ThreadingHTTPServer` 下同一个 `MediaConsoleApp` 被多个请求线程同时使用，素材清单缓存
+  （`_assets_cache`）、品类目录和视觉识别凭据字典都是读-改-写：重扫/清空缓存时另一个线程
+  会把 `None` 当列表用（实测 `TypeError: 'NoneType' object is not iterable`）；签发凭据与
+  清理过期凭据并发时，会在迭代字典的过程中改大小。
+- `create_server()` 与 `PulseHttpServer` 对 `--host 0.0.0.0` 毫无阻拦，一次手滑就把素材库、
+  审批台和磁盘路径暴露给整个局域网。
+- 桌面快捷方式命令把路径直接塞进 PowerShell 单引号字符串：路径或名字里带一个 `'`
+  就能截断字面量，后半段被当成命令执行。
+- `build_service_app()` 默认把审核台账写到相对路径 `.pulse/`，换个工作目录启动就"丢"了
+  历史审核记录。
+
+**改动**
+
+- `MediaConsoleApp` 新增 `_state_lock`（`RLock`），`assets()`、`refresh_catalog()`、`catalog`
+  与签发/清理/校验识别凭据全部纳入；`_purge_expired_tickets()` 自带锁，任何线程都能安全调用。
+- `pulse/api/http_server.py` 新增 `is_loopback_bind()` / `ensure_local_bind()`：只允许绑回环名
+  或回环 IP，绑 `0.0.0.0`、局域网 IP、空 host 一律 `ValueError`；确需对局域网开放必须显式
+  设置 `PULSE_ALLOW_REMOTE_BIND=1`。控制台 `create_server()` 与 `PulseHttpServer` 都走这道闸门。
+- `launcher.py` 新增 `_ps_literal()`（PowerShell 单引号转义，`'` → `''`），
+  TargetPath / WorkingDirectory / 快捷方式名全部改走它。
+- `pulse/api/wiring.py` 新增 `default_data_dir()`：`PULSE_DATA_DIR` > 源码仓库根 > 当前目录；
+  审核台账默认落 `default_data_dir()/publish_review.sqlite3`，显式传入的 `review_ledger_path`
+  仍然优先。
+
+**验证**
+
+- 新增 10 项测试（缓存并发读写、凭据并发签发/清理、拒绝绑 0.0.0.0、opt-in 放行、单引号转义、
+  数据目录优先级与显式路径优先）；全仓 996 项全绿（1.23.29 为 986）。
+
 ## [1.23.29] — 2026-12-04
 
 ### 控制台拒绝跨站写入与 DNS 重绑定；复核不再默认「自有素材」；冷却台账跟着素材走

@@ -8,6 +8,7 @@ import json
 import re
 import struct
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -2585,3 +2586,96 @@ def test_asset_card_shows_review_hints_without_blocking(tmp_path) -> None:
     assert payload["review_flags"] == ["third_party_mark"]
     assert payload["review_labels"] == ["画面中有他人商标/铭牌"]
     assert payload["review_blocking"] == []
+
+
+def test_create_server_refuses_to_listen_beyond_loopback(tmp_path, monkeypatch) -> None:
+    """误绑 0.0.0.0 会把素材库和磁盘路径暴露给整个局域网，必须显式 opt-in。"""
+    from pulse.api.http_server import REMOTE_BIND_OPT_IN
+
+    app = make_app(tmp_path)
+    monkeypatch.delenv(REMOTE_BIND_OPT_IN, raising=False)
+    with pytest.raises(ValueError, match="只应绑定本机"):
+        create_server(app, host="0.0.0.0", port=0)
+
+
+def test_concurrent_assets_reads_do_not_break_the_cache(tmp_path) -> None:
+    """一个线程在重扫/清空缓存时，另一个线程不能拿到 ``None`` 或半成品列表。"""
+    app = make_app(tmp_path)
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            for _ in range(1000):
+                assert isinstance(app.assets(fresh=True), list)
+        except BaseException as exc:  # noqa: BLE001 - 线程异常要带回主线程断言
+            errors.append(exc)
+
+    def refresher() -> None:
+        try:
+            for _ in range(1000):
+                app.refresh_catalog()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=reader, daemon=True),
+        threading.Thread(target=refresher, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == []
+    assert app.assets() == []
+
+
+def test_concurrent_ticket_purge_does_not_break_dict_iteration(tmp_path) -> None:
+    """签发凭据与清理过期凭据并发时，不能在迭代字典时被另一个线程改大小。"""
+    from pulse.services.media.config import VISION_TICKET_TTL_SECONDS
+
+    app = make_app(tmp_path)
+    stale = datetime.now(timezone.utc) - timedelta(seconds=VISION_TICKET_TTL_SECONDS + 60)
+    app._vision_tickets.update(
+        {
+            f"stale-{index}": {
+                "content_hash": "stale",
+                "file_name": "stale.jpg",
+                "process": "",
+                "sub_process": "",
+                "issued_at": stale,
+            }
+            for index in range(20)
+        }
+    )
+    errors: list[BaseException] = []
+
+    def issuer() -> None:
+        try:
+            for index in range(300):
+                app.describe(
+                    file_name=f"IMG_{index}.jpg",
+                    data=b"\xff\xd8img" + str(index).encode(),
+                    process="铸件",
+                    sub_process="阀体",
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def purger() -> None:
+        try:
+            for _ in range(3000):
+                app._purge_expired_tickets()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=issuer, daemon=True),
+        threading.Thread(target=purger, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == []
+    assert not [key for key in app._vision_tickets if key.startswith("stale-")]
+    assert app._vision_tickets, "并发清理不能把未过期的凭据也清掉"

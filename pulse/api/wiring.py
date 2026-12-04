@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,25 @@ from pulse.shared.enums import Platform
 
 DEMO_ACCOUNT_ID = "acct_demo_linkedin"
 DEMO_ACCOUNT_URN = "urn:li:organization:demo-placeholder"
+
+#: 运行期数据目录的环境变量。服务从别的目录启动时靠它把台账钉在固定位置，
+#: 否则 ``.pulse/`` 会跟着当前工作目录跑，同一个服务换个目录启动就"丢"了审核记录。
+DATA_DIR_ENV = "PULSE_DATA_DIR"
+
+
+def default_data_dir() -> Path:
+    """运行期数据目录（冷却台账、审核台账都落这里）。
+
+    优先级：``PULSE_DATA_DIR`` > 源码仓库根 > 当前工作目录。
+    这样 ``python -m pulse.api.http_server`` 在仓库里任何子目录启动都写同一份台账。
+    """
+    override = str(os.environ.get(DATA_DIR_ENV) or "").strip()
+    if override:
+        return Path(override)
+    root = Path(__file__).resolve().parents[2]  # pulse/api/wiring.py -> 仓库根
+    if (root / "pyproject.toml").is_file():
+        return root
+    return Path.cwd()
 
 
 @dataclass(frozen=True)
@@ -94,10 +114,11 @@ def build_service_app(
 ) -> ApiApp:
     """生产接线：各域服务由调用方注入，这里只负责按契约把它们扣起来。"""
     compliance = compliance or ComplianceService()
-    # 发布前的素材审核闸门 + 审核台账：默认落 .pulse/ 下，和素材冷却台账同目录
-    review = PublishReviewGate(
-        PublishAuditLedger(Path(review_ledger_path or (Path(".pulse") / "publish_review.sqlite3")))
+    # 发布前的素材审核闸门 + 审核台账：默认落 default_data_dir() 下，和冷却台账同目录
+    ledger_dir = Path(review_ledger_path) if review_ledger_path is not None else (
+        default_data_dir() / "publish_review.sqlite3"
     )
+    review = PublishReviewGate(PublishAuditLedger(ledger_dir))
     dispatcher = Dispatcher(
         accounts=IdentityAccountRegistry(identity),
         schedules=InMemoryScheduleStore(),

@@ -241,3 +241,27 @@ def test_same_origin_cors_is_echoed_not_wildcard(client):
     assert response.headers["access-control-allow-origin"] == origin
     assert response.headers["access-control-allow-origin"] != "*"
 
+
+def test_server_refuses_to_bind_all_interfaces(monkeypatch) -> None:
+    """默认不允许监听 0.0.0.0：接口层服务只应给本机用。"""
+    from pulse.api.http_server import REMOTE_BIND_OPT_IN
+
+    monkeypatch.delenv(REMOTE_BIND_OPT_IN, raising=False)
+    with pytest.raises(ValueError, match="只应绑定本机"):
+        PulseHttpServer(build_demo_app(), host="0.0.0.0", port=0)
+
+
+def test_bind_guard_can_be_opted_out_explicitly(monkeypatch) -> None:
+    """确需对局域网开放时，必须显式设开关；开关打开后正常绑定。"""
+    from pulse.api.http_server import REMOTE_BIND_OPT_IN, ensure_local_bind
+
+    monkeypatch.delenv(REMOTE_BIND_OPT_IN, raising=False)
+    for host in ("127.0.0.1", "localhost", "::1", "127.0.0.5"):
+        ensure_local_bind(host)
+    for host in ("0.0.0.0", "", "192.168.1.20", "example.com"):
+        with pytest.raises(ValueError):
+            ensure_local_bind(host)
+
+    monkeypatch.setenv(REMOTE_BIND_OPT_IN, "1")
+    ensure_local_bind("0.0.0.0")  # 显式 opt-in 后不再抛错
+

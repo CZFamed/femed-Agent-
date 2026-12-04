@@ -676,16 +676,26 @@ def _open_server(app: MediaConsoleApp, host: str, port: int):
         return create_server(app, host=host, port=0)
 
 
+def _ps_literal(value: object) -> str:
+    """把任意值包成 PowerShell **单引号**字符串字面量。
+
+    单引号字符串里唯一需要处理的就是单引号本身（写成两个）。不这样转义，
+    路径里带一个 ``'``（如 ``D:\\O'Brien\\...``）就能截断字面量、把后半段当命令执行。
+    """
+    text = str(value)
+    return "'" + text.replace("'", "''") + "'"
+
+
 def shortcut_powershell_command(*, target: str | Path, name: str = SHORTCUT_NAME) -> str:
     """生成"创建桌面快捷方式"的 PowerShell 命令（纯 ASCII 也可安全传递中文）。"""
     bat = Path(target)
     return (
         "$s=New-Object -ComObject WScript.Shell;"
         "$p=Join-Path ([Environment]::GetFolderPath('Desktop')) "
-        f"'{name}.lnk';"
+        f"{_ps_literal(name + '.lnk')};"
         "$l=$s.CreateShortcut($p);"
-        f"$l.TargetPath='{bat}';"
-        f"$l.WorkingDirectory='{bat.parent}';"
+        f"$l.TargetPath={_ps_literal(bat)};"
+        f"$l.WorkingDirectory={_ps_literal(bat.parent)};"
         "$l.IconLocation='%SystemRoot%\\system32\\shell32.dll,21';"
         "$l.Save();"
         "Write-Output $p"
