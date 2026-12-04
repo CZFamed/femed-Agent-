@@ -1,3 +1,18 @@
+## [1.23.31] — 2026-12-04
+
+### 问题
+- 版本声明漂移：`README.md` 仍写 V1.22.0，`pulse/tasks/TASKS.md` 仍写 V1.21.0 / 790 项，与代码的 1.23.30 / 996 项不符；README 目录表把 media / console 写成 161 / 87 项，其余域仍标"尚未开工"。
+- `pulse/contracts/MEDIA_LIBRARY.md` 页眉写 v1.7.2、标题写 v1.7.3，自相矛盾。
+- `AGENTS.md` 写"各域尚无代码"、测试基线 354 项，均为过期快照。
+- 版本守护只校验三处版本号，README / TASKS / 契约的漂移不会被拦住。
+
+### 改动
+- README、TASKS、AGENTS、MEDIA_LIBRARY 页眉全部追平到 1.23.31（媒体库契约 v1.7.3），分域测试数改为 2026-12-04 实测。
+- `pulse/shared/tests/test_release_version.py` 由 5 项扩到 9 项：新增 README 版本、TASKS 版本、README 与契约交叉一致、媒体库契约页眉与标题一致四项断言。
+
+### 验证
+- `pulse/shared/tests/` 30 项全绿；全仓 **1000 项全绿、0 xfail**（1.23.30 为 996）。
+
 ## [1.23.30] — 2026-12-04
 
 ### 控制台共享状态加锁；服务拒绝误绑 0.0.0.0；快捷方式转义单引号；台账不再跟着工作目录跑

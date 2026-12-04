@@ -1,32 +1,32 @@
 # Pulse 开发任务板
 
-> 维护人：**root**　｜　更新：2026-09-22
+> 维护人：**root**　｜　更新：2026-12-04
 > 状态：`TODO` / `IN_PROGRESS` / `BLOCKED` / `VERIFY`（待 A6 验证）/ `DONE`
 > **子 agent 不修改本文件**，完成任务后在交付消息中报告，由 root 更新。
 
 ---
 
-## 当前状态（2026-09-22 按代码核实）
+## 当前状态（2026-12-04 按代码核实）
 
-**产品版本 V1.21.0｜接口契约 v1.1｜媒体库契约 v1.7.3｜全仓 790 项全绿（0 xfail）。**
+**产品版本 V1.23.31｜接口契约 v1.1｜媒体库契约 v1.7.3｜全仓 1000 项全绿（0 xfail）。**
 （`v1.17.0` 新增 A1/A3；`v1.17.1` 交付 A6 独立验证；`v1.17.2` 修掉 F-1/F-2/F-3/F-5；
-`v1.18.0` 交付 A4 合规与治理域。）
+`v1.18.0` 交付 A4 合规与治理域；`v1.23.27`–`v1.23.30` 的安全加固与修复逐条见 `CHANGELOG.md`。）
 （标签漂移已于 2026-09-17 处理完毕：补打 `v1.14.0`–`v1.15.2` 四个带注释标签并推送，见文末「版本管理」。）
 
 | 域 | 计划波次 | 状态 | 依据 |
 | --- | --- | --- | --- |
 | W0 契约与治理 | Root | **DONE** | 契约 v1.1、`AGENTS.md`、协同方案、派工单、基线测试 |
 | A2 发布网关 | W1 | **DONE** | `pulse/services/publish/`（80 项单测），见「W1 执行记录」 |
-| 媒体资产域 + 控制台 | **计划外**（2026-09-11 新增） | **DONE** | `pulse/services/media/`（161 项）+ `pulse/console/`（87 项） |
-| A1 内容生产 | W1 | **DONE**（2026-09-22） | `pulse/services/content/`（**74 项单测**）：brief 解析、平台 Prompt 模板、标签白名单、素材选用器、模型路由 + token 熔断、Variant 派生、固定文案桩。**由 root 直接实现**，原因见下方「W1 重启记录」 |
-| A3 调度与账号 | W1 | **DONE**（2026-09-22） | `pulse/services/scheduler/`（**137 项**）+ `pulse/services/identity/`（**63 项**）：eager 可测的 Celery 接线、延迟投递、限流与配额预检、best-time、账号与凭据、Token 脱敏、停用熔断。子 agent `a3_scheduler` 交付，root 独立复核 |
-| A4 合规与治理 | W2 | **DONE**（2026-09-22） | `pulse/services/compliance/`（**34 项**）：规则引擎、版权、敏感词（外置词表）、平台质量规则、**制裁与出口管制筛查**、block/warn 与豁免留痕、`ComplianceInfo` 闸门、FR-4 三条件。**由 root 直接实现**（6 个 A4 实例均未收到任务正文） |
-| A5 接口层与审批台 | W2 | **DONE**（2026-09-22） | `pulse/api/`（**32 项**）：契约 §7 的 11 个端点、审批工作流（含 diff 留痕与三条件强制单条复核）、半自动导出入口、看板（询盘口径）、统一错误体。**由 root 直接实现**（3 个 A5 实例均未收到任务正文） |
-| A6 独立验证 | W2 | **DONE**（2026-09-22） | `pulse/tests/`（65 项：62 通过 + 3 项 `xfail`）：契约一致性、端到端集成、风控与幂等演练、生成质量回归框架。子 agent `a6_verifier` 交付，root 复核 |
+| 媒体资产域 + 控制台 | **计划外**（2026-09-11 新增） | **DONE** | `pulse/services/media/`（251 项）+ `pulse/console/`（187 项） |
+| A1 内容生产 | W1 | **DONE**（2026-09-22） | `pulse/services/content/`（**87 项单测**）：brief 解析、平台 Prompt 模板、标签白名单、素材选用器、模型路由 + token 熔断、Variant 派生、双语短文、固定文案桩。**由 root 直接实现**，原因见下方「W1 重启记录」 |
+| A3 调度与账号 | W1 | **DONE**（2026-09-22） | `pulse/services/scheduler/`（**138 项**）+ `pulse/services/identity/`（**63 项**）：eager 可测的 Celery 接线、延迟投递、限流与配额预检、best-time、账号与凭据、Token 脱敏、停用熔断。子 agent `a3_scheduler` 交付，root 独立复核 |
+| A4 合规与治理 | W2 | **DONE**（2026-09-22） | `pulse/services/compliance/`（**39 项**）：规则引擎、版权、敏感词（外置词表）、平台质量规则、**制裁与出口管制筛查**、block/warn 与豁免留痕、`ComplianceInfo` 闸门、FR-4 三条件、素材复核标记。**由 root 直接实现**（6 个 A4 实例均未收到任务正文） |
+| A5 接口层与审批台 | W2 | **DONE**（2026-09-22） | `pulse/api/`（**57 项**）：契约 §7 的 11 个端点、审批工作流（含 diff 留痕与三条件强制单条复核）、半自动导出入口、看板（询盘口径）、统一错误体、Host/Origin 守卫。**由 root 直接实现**（3 个 A5 实例均未收到任务正文） |
+| A6 独立验证 | W2 | **DONE**（2026-09-22） | `pulse/tests/`（**68 项，0 xfail**）：契约一致性、端到端集成、风控与幂等演练、生成质量回归框架。子 agent `a6_verifier` 交付，root 复核 |
 
-**各域测试分布（2026-09-22）**：各域单测 shared 26 ｜ publish 80 ｜ media 166 ｜ console 88 ｜
-**content 74** ｜ **scheduler 138** ｜ **identity 63** ｜ **compliance 34** ｜ **api 43** ｜
-**console 98**（含审批台 10） = **722**；跨域验证（A6）`pulse/tests/` **68** → **全仓 790 项**。
+**各域测试分布（2026-12-04 实测）**：shared 30 ｜ publish 80 ｜ media 251 ｜ console 187 ｜
+content 87 ｜ scheduler 138 ｜ identity 63 ｜ compliance 39 ｜ api 57 = **932**；
+跨域验证（A6）`pulse/tests/` **68** → **全仓 1000 项，0 xfail**。
 
 **W2 全部交付（2026-09-22）**：A4 合规域、A5 接口层与审批台、A6 独立验证**三个域都已交付**，
 六个门禁复跑通过。A4/A5 由 **root 直接实现**（子 agent 投递失败累计 6 例：A4 ×3、A5 ×3，
@@ -73,7 +73,7 @@ A6 本轮 spawn 的实例仍未收到任务正文，故由 root 代跑并补了�
 | W0-4 | 目录骨架与 shared 类型 | Root | **DONE** | `pulse/shared/`（4 文件，导入与契约版本校验通过） |
 | W0-6 | 子 Agent 任务书（分工落地到可验收粒度） | Root | **DONE** | 协同方案 §9 |
 | W0-7 | 根级共享文件归属 + pytest 收集口径 | Root | **DONE** | `pyproject.toml` `testpaths=["pulse"]`、`pulse/services/__init__.py` |
-| W0-8 | 共享契约基线测试常驻化 | Root | **DONE** | `pulse/shared/tests/`（契约基线 **21 项** + 版本守护 **5 项** = **26 项**，全绿） |
+| W0-8 | 共享契约基线测试常驻化 | Root | **DONE** | `pulse/shared/tests/`（契约基线 **21 项** + 版本守护 **9 项** = **30 项**，全绿） |
 | W0-9 | 子 Agent 派工单（执行层） | Root | **DONE** | `pulse/docs/dispatch/`（README + A1–A6 六份） |
 | W0-5 | Git 仓库初始化与首次提交 | Root | **DONE** | `main` 分支；提交见文末"提交记录" |
 | W0-10 | 版本元数据统一为 **V1.0.0** | Root | **DONE** | `pyproject.toml`、`pulse/__init__.py`、`test_release_version.py` |
@@ -106,7 +106,7 @@ A6 本轮 spawn 的实例仍未收到任务正文，故由 root 代跑并补了�
 ### W0-8 说明（子 agent 必读）
 
 - 共享层基线测试落在 **`pulse/shared/tests/`**（root 自己的域），契约基线 **21 项**、
-  加 `test_release_version.py` 的 5 项共 **26 项**（2026-09-17 起），覆盖：枚举白名单、
+  加 `test_release_version.py` 的 9 项共 **30 项**（2026-12-04 起），覆盖：枚举白名单、
   平台必填项、时区偏移、素材授权、合规硬拦截、`受理≠发布` 约束、错误分级三分法、ID 前缀与时间前缀单调性、序列化。
 - **若你的改动让 `pulse/shared/tests/` 失败，先怀疑自己的实现**，不要改 `pulse/shared/`。
 - 例外：这些断言里断言的是**契约语义**而非实现细节。若你确信某条断言与 `contracts/INTERFACES.md` 冲突，
@@ -293,14 +293,14 @@ A6 本轮 spawn 的实例仍未收到任务正文，故由 root 代跑并补了�
 | 1.10.0 – 1.11.0 | 视觉自检与真因回传、实拍视频抽帧识别入库 |
 | 1.12.0 – 1.15.2 | 先查重再识别、导出即冷却、素材搬家同步、PSD 设计稿支持、启动器双实例修复 |
 
-对应契约：`pulse/contracts/MEDIA_LIBRARY.md`（当前 v1.7.2）。
+对应契约：`pulse/contracts/MEDIA_LIBRARY.md`（当前 v1.7.3）。
 
 ---
 
 ## 版本管理（V1.17.0 · 2026-09-22）
 
 **当前版本 = V1.17.0**（代码三处一致 + tag 同步）。三处版本号必须一致，由
-`pulse/shared/tests/test_release_version.py` 守护（5 项）：
+`pulse/shared/tests/test_release_version.py` 守护（9 项）：
 
 | 位置 | 当前取值 | 真源属性 |
 | --- | --- | --- |
@@ -309,7 +309,7 @@ A6 本轮 spawn 的实例仍未收到任务正文，故由 root 代跑并补了�
 | `CHANGELOG.md` | `## [1.17.0]` | 逐版本条目 |
 | 契约版本（独立于产品版本） | `1.1` | `pulse.shared.CONTRACT_VERSION` |
 
-媒体库契约版本是**第三个独立版本线**，当前 `1.7.2`（`pulse/contracts/MEDIA_LIBRARY.md` §5 有变更记录）。
+媒体库契约版本是**第三个独立版本线**，当前 `1.7.3`（`pulse/contracts/MEDIA_LIBRARY.md` §5 有变更记录）。
 
 > ✅ **版本漂移已处理（2026-09-17）**：核查时 `git tag` 只到 `v1.13.0`（20 个标签），
 > 而三处版本号已到 1.15.2——1.14.0 / 1.15.0 / 1.15.1 / 1.15.2 四个版本都没标签，
@@ -380,3 +380,4 @@ A6 本轮 spawn 的实例仍未收到任务正文，故由 root 代跑并补了�
 | 工作区根的两张控制台预览图 | 删除 | 开发期截图，非交付物 |
 | 版本漂移 | 追平 | `pyproject.toml` / `pulse.__version__` / `CHANGELOG.md` 停在 1.4.0 而 tag 已到 v1.7.1；已统一为 1.8.0 并补写 1.4.1–1.7.1 变更记录 |
 | 版本引用对齐 | 更新 | README 头部版本、标签/发布示例、TASKS 版本管理节、AGENTS 文档清单、派工单与 `.gitignore` 中的素材计数 |
+

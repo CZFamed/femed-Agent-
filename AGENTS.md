@@ -52,10 +52,9 @@
 
 每个目录有唯一所有者。**只写自己的目录，不写别人的。**
 
-> **开工前先看代码是否存在（2026-09-17 核实）**：下表里 A1 / A3 / A4 / A5 / A6 的目录
-> **目前都还没有代码**，仓库里实际存在的只有 `pulse/shared/`、`pulse/services/publish/`、
-> `pulse/services/media/`、`pulse/console/` 与它们各自的测试。
-> 现状与证据见 `pulse/tasks/TASKS.md`「当前状态」一节；不要按"已经做完"来假设。
+> **开工前先看代码是否存在（2026-12-04 复核）**：下表里所有域目录**均已交付**——A1 内容生产、
+> A3 调度与账号、A4 合规、A5 接口层、A6 跨域验证都有实现与单测，不再有"只有派工单、没有代码"的目录。
+> 但"已交付"不等于"完美"：未修项与已知缺口以 `pulse/tasks/TASKS.md`「当前状态」和 CHANGELOG 为准。
 
 | 目录 | 所有者 | 说明 |
 | --- | --- | --- |
@@ -197,8 +196,8 @@ uv pip install --python "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe
 
 ### 5.4 已验证的基线
 
-**基线测试已存在且全绿**：`pulse/shared/tests/` 共 **26 项**，均属 root 所有——
-`test_contract_baseline.py` **21 项**（契约语义）+ `test_release_version.py` **5 项**（三处版本号一致性）。
+**基线测试已存在且全绿**：`pulse/shared/tests/` 共 **30 项**，均属 root 所有——
+`test_contract_baseline.py` **21 项**（契约语义）+ `test_release_version.py` **9 项**（版本号三处 + README / TASKS / 媒体库契约声明）。
 
 覆盖：`Platform` 白名单（**VK 已入枚举，TikTok 不得进入**）、`scheduled_at` 时区偏移、LinkedIn / YouTube / VK 必填
 `options`、素材 `license_status`（禁止 `pending` 发布）、`compliance.blocked` 硬拦截、hashtag 规范、
@@ -208,27 +207,35 @@ uv pip install --python "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe
 & "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe" -m pytest -p no:cacheprovider pulse/shared/tests
 ```
 
-**全仓测试基线（2026-09-17 实测）：354 项全绿**，分布如下。这里只有**域内单测**，
-跨域集成与风控演练（A6，`pulse/tests/`）仍未开工。
+**全仓测试基线（2026-12-04 实测）：1000 项全绿、0 xfail。** 分布如下（`pytest --collect-only -q` 汇总）：
 
 | 位置 | 数量 |
 | --- | --- |
-| `pulse/shared/tests/`（root） | 26 |
+| `pulse/shared/tests/`（root） | 30 |
 | `pulse/services/publish/tests/`（A2） | 80 |
-| `pulse/services/media/tests/` | 161 |
-| `pulse/console/tests/` | 87 |
+| `pulse/services/media/tests/` | 251 |
+| `pulse/console/tests/` | 187 |
+| `pulse/services/content/tests/`（A1） | 87 |
+| `pulse/services/scheduler/tests/`（A3） | 138 |
+| `pulse/services/identity/tests/`（A3） | 63 |
+| `pulse/services/compliance/tests/`（A4） | 39 |
+| `pulse/api/tests/`（A5） | 57 |
+| `pulse/tests/`（A6 跨域） | 68 |
 
 ```powershell
 & "D:\agent开发\菲美得\agent\.venv\Scripts\python.exe" -m pytest -p no:cacheprovider
-# 354 passed
+# 1000 passed
 ```
+
+> 这组数字只记录**某次实测**；测试增减后不必逐处改文档，但**版本号**（§5.4 上方三处 + git tag）
+> 与接口/媒体库契约版本是硬约束，`pulse/shared/tests/test_release_version.py` 会拦。
 
 若你的改动让这些校验失败，**先怀疑自己的实现，不要改 `pulse/shared/`**（属 root 所有）。
 确信某条断言与 `contracts/INTERFACES.md` 冲突 → 消息 root，附契约条款编号。
 
 > **历史澄清（避免再次误传）**：本文曾写"`pulse/shared/` 已通过 16 项校验"，但当时仓库中并不存在测试文件；
 > 随后又被改写成"当前没有任何自动化测试"。两者都不准确。**以上面这段为准**——契约基线是 21 项（v1.1 版）、
-> 加上版本守护共 26 项（2026-09-17 起），位置在
+> 加上版本守护共 30 项（2026-12-04 起），位置在
 > `pulse/shared/tests/`，且属于 root 自己的域（各域单测仍在 `pulse/services/<域>/tests/`，A6 的跨域测试在 `pulse/tests/`）。
 
 ---

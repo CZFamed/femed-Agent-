@@ -1,6 +1,6 @@
 # 媒体资产库与召回策略契约 v1.7.3
 
-> 所有者：root　｜　冻结日期：2026-09-11　｜　最近升版：2026-09-15（v1.7.2）　｜　实现：`pulse/services/media/`
+> 所有者：root　｜　冻结日期：2026-09-11　｜　最近升版：2026-09-20（v1.7.3）　｜　实现：`pulse/services/media/`
 > 关联：`AGENTS.md` §3 铁律、`pulse/contracts/INTERFACES.md`（发布契约）
 
 本契约定义**素材入库**与**素材召回**两条链路。发布契约（INTERFACES.md）仍然有效，
