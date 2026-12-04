@@ -853,11 +853,30 @@ class Dispatcher:
                 updated_at=moment,
             )
         )
-        submission = self._submit_dispatch(job, countdown=0.0)
+        submission = self._submit_guarded(job, moment, countdown=0.0)
         job = self._jobs.save(job.evolve(task_id=submission.task_id))
+        # 任务此前若已判终态失败，`_advance_schedule` 会把排期也推到 `failed`；
+        # 而 `failed` 是契约 §3.2 的终态，正常状态机没有回边。人工重投是操作员
+        # **显式撤回那次失败**，所以这里先做补偿回滚：排期退回 `scheduled`，
+        # 之后任务发布成功时 `_advance_schedule` 才能把排期继续推进到 published。
         schedule = self._schedules.get(job.schedule_id) if job.schedule_id else None
+        if schedule is not None and schedule.status_value is ScheduleStatus.FAILED:
+            schedule = self._schedules.save(
+                schedule.evolve(status=ScheduleStatus.SCHEDULED, updated_at=moment)
+            )
+            self.log.info("人工重投：排期 %s 从 failed 回退到 scheduled", schedule.id)
         self.log.info("人工重投 %s", job.id)
         return self._job_outcome(job, schedule)
+
+    def account_snapshot(self, account_id: str) -> AccountView | None:
+        """账号只读快照；不存在返回 None。
+
+        供接口层校验"账号归属平台"用：不触发熔断、不告警，也不暴露凭据。
+        """
+
+        if not account_id:
+            return None
+        return self._accounts.account_view(account_id)
 
     # -- 熔断 ---------------------------------------------------------------
 

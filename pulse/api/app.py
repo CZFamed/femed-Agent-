@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, ClassVar, Mapping, Sequence
 
 from pulse.api.approvals import BATCH_APPROVE, ApprovalService
 from pulse.api.errors import ApiResponse, bad_request, conflict, forbidden, not_found, unsupported
+from pulse.services.content.errors import ContentNotFoundError
 from pulse.shared.enums import Platform, VariantStatus
 from pulse.shared.models import UnifiedPost
 
@@ -85,6 +88,14 @@ class ApiApp:
     #: 未注入时退回补贴前的行为，只做授权状态判定
     review: Any | None = None
     clock: Callable[[], datetime] = _now
+    #: 进程内串行锁：服务端是 ThreadingHTTPServer，审批/排期/删除都是"读-改-写"，
+    #: 并发双击会出现重复审批记录、重复入队（A6 审计 P1-API-6）。
+    #: 用 RLock 是为了让处理器之间可以安全地复用（同步实现，无重入死锁风险）。
+    _lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
+    #: OAuth 接入会话（state → 会话）；state 必须不可预测，且服务重启后应视为失效
+    _oauth_sessions: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     # ---------- 路由表（路径与契约 §7 逐字一致） ----------
 
@@ -139,7 +150,9 @@ class ApiApp:
                     continue
                 matched = self._alias_params(handler_name, matched)
                 handler = getattr(self, handler_name)
-                return handler(matched, payload, params, actor)
+                # 串行化处理：审批、入队、吊销都是读-改-写，HTTP 层是多线程的。
+                with self._lock:
+                    return handler(matched, payload, params, actor)
             return not_found(f"没有这个端点：{verb} {target}").response()
         except Exception as exc:  # noqa: BLE001 - 统一转错误体是设计目标
             return map_exception(exc)
@@ -241,7 +254,9 @@ class ApiApp:
         if "platforms" in body and body["platforms"]:
             wanted = [str(item).lower() for item in body["platforms"]]
 
-        variants: list[dict[str, Any]] = []
+        # 先解析全部绑定再动手生成：平台未绑定时必须在**写入任何变体之前**失败，
+        # 否则多平台派生会留下"前几个平台已落库、后面报 409"的半成品（A6 审计 P1-API-3）。
+        resolved: list[tuple[str, Any]] = []
         for platform in wanted:
             binding = self.bindings.get(platform)
             if binding is None:
@@ -249,6 +264,10 @@ class ApiApp:
                     f"平台 {platform} 没有账号绑定，无法派生变体（先在 bindings 里配置账号）",
                     platform=platform,
                 )
+            resolved.append((platform, binding))
+
+        variants: list[dict[str, Any]] = []
+        for platform, binding in resolved:
             derived = self.content.generate_variant(content.brief_id, platform, account=binding)
             self.posts.register(derived.post)
             variants.append(self.variant_payload(self.content.store.get_variant(derived.variant_id)))
@@ -274,7 +293,7 @@ class ApiApp:
         content_id = params["content_id"]
         try:
             self.content.store.get_content(content_id)
-        except Exception as exc:  # noqa: BLE001
+        except ContentNotFoundError as exc:
             raise not_found(f"找不到内容 {content_id}", content_id=content_id) from exc
         variants = [
             self.variant_payload(item)
@@ -358,6 +377,21 @@ class ApiApp:
                 platform=variant.platform.value,
             )
 
+        # 先取 UnifiedPost：它不在登记表里时必须在**创建排期之前**失败，
+        # 否则会留下一条永远发不出去的 pending 排期（A6 审计 P1-API-1）。
+        post = self._post_for_variant(variant_id)
+        account = dispatcher.account_snapshot(account_id)
+        if account is None:
+            raise not_found(f"找不到账号 {account_id}", account_id=account_id)
+        if str(account.platform) != variant.platform.value:
+            raise conflict(
+                f"账号 {account_id} 属于 {account.platform}，不能承接 {variant.platform.value} 变体"
+                "（避免把 LinkedIn 文案排到 YouTube 账号）",
+                account_id=account_id,
+                account_platform=str(account.platform),
+                variant_platform=variant.platform.value,
+            )
+
         scheduled_at = _parse_datetime(body.get("scheduled_at"))
         at_best_time = bool(body.get("at_best_time", scheduled_at is None))
         schedule = dispatcher.create_schedule(
@@ -368,12 +402,22 @@ class ApiApp:
             actor=str(body.get("actor") or actor or "system"),
             now=self.clock(),
         )
-        post = self._post_for_variant(variant_id)
-        plan = dispatcher.enqueue_schedule(
-            schedule.id,
-            now=self.clock(),
-            unified_post_id=post.unified_post_id,
-        )
+        try:
+            plan = dispatcher.enqueue_schedule(
+                schedule.id,
+                now=self.clock(),
+                unified_post_id=post.unified_post_id,
+            )
+        except Exception:
+            # 入队失败（配额/限流/队列不可用）时把刚建的排期收回，
+            # 不留"pending 但永远不会被消费"的脏记录（A6 审计 P1-API-1）。
+            dispatcher.cancel_schedule(
+                schedule.id,
+                actor="system",
+                reason="入队失败自动回滚",
+                now=self.clock(),
+            )
+            raise
         return ApiResponse(
             201,
             {
@@ -562,20 +606,34 @@ class ApiApp:
         account = identity.get_account(account_id)
         callback = str(body.get("redirect_uri") or "").strip()
         client_id = str(body.get("client_id") or "").strip()
-        missing = [name for name, value in (("client_id", client_id), ("redirect_uri", callback)) if not value]
+        client_secret = str(body.get("client_secret") or "").strip()
+        missing = [
+            name
+            for name, value in (
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("redirect_uri", callback),
+            )
+            if not value
+        ]
+        # state 必须不可预测且和会话绑定：时间戳可被猜到，授权回调会被劫持
+        # （A6 审计 P1-API-8）。密钥本身只记录"是否提供"，绝不回显、不落盘。
+        state = secrets.token_urlsafe(32)
         session = {
             "account_id": account.id,
             "platform": account.platform.value if hasattr(account.platform, "value") else str(account.platform),
-            "state": f"oauth_{account.id}_{int(self.clock().timestamp())}",
+            "state": state,
             "status": "pending_configuration" if missing else "pending_authorization",
             "authorize_url": None,
             "missing": missing,
+            "client_secret_provided": bool(client_secret),
             "requested_by": str(body.get("actor") or actor or "system"),
             "note": (
                 "TODO(need-real-data)：平台应用凭据（client_id/secret）与回调地址未提供，"
                 "因此不生成授权链接；补齐后由部署层调用平台授权端点"
             ),
         }
+        self._oauth_sessions[state] = session
         return ApiResponse(202, {"oauth": session})
 
     # ---------- 10) DELETE /api/v1/accounts/{account_id}/credential ----------

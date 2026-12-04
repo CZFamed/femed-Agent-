@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from pulse.api.errors import conflict, forbidden, not_found
+from pulse.services.content.errors import ContentNotFoundError
 from pulse.shared.enums import VariantStatus
 
 #: 审批动作（契约 §6 `approvals.action`）
@@ -196,7 +197,7 @@ class ApprovalService:
     def _variant(self, variant_id: str) -> Any:
         try:
             return self.content.get_variant(str(variant_id))
-        except Exception as exc:  # noqa: BLE001 - 统一转成 404
+        except ContentNotFoundError as exc:
             raise not_found(f"找不到变体 {variant_id}", variant_id=variant_id) from exc
 
     def _reviewable(self, variant_id: str) -> Any:

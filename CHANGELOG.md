@@ -1,3 +1,21 @@
+## [1.23.33] — 2026-12-04
+
+### 问题
+- 人工重投（`retry_job`）只把任务重新投递，排期记录仍停在 `failed`：平台已经发出，任务板与排期列表却永远显示失败（A6 审计 P1-SCHED-1）。
+- 接口层 `post_brief` 先落库、后逐平台校验绑定：第二个平台缺 binding 时，第一个变体已经写入，留下半成品（P1-API-1）。
+- `post_variant_schedule` 先建排期、后取 `post`：取详情失败会留下无人认领的 `pending` 排期；也不校验账号平台归属，LinkedIn 文案可以排到 YouTube 账号（P1-API-3/4）。
+- 读接口把存储故障统一 `except` 成 404，真实故障被伪装成"不存在"；`ThreadingHTTPServer` 下审批与入队无锁，并发双击会重复入队（P1-API-6）。
+- OAuth `state` 用 `oauth_{account}_{时间戳}`，可预测且不落任何会话记录；`client_secret` 从不参与"缺少配置"判断（P1-API-8）。
+
+### 改动
+- `pulse/services/scheduler/dispatcher.py`：`retry_job` 改走 `_submit_guarded`，提交成功后把 `failed` 排期回滚为 `scheduled`；新增 `account_snapshot()` 供接口层查询账号平台而不触发熔断。
+- `pulse/api/app.py`：`handle()` 全程持 `RLock` 串行化；`post_brief` 先解析全部平台绑定再生成；`post_variant_schedule` 改为先取 post/账号、校验平台归属，入队失败自动回滚排期；读接口只捕 `ContentNotFoundError` 转 404；OAuth 改为 `secrets.token_urlsafe(32)` 并写入 `_oauth_sessions`，`client_secret` 纳入 `missing`。
+- `pulse/api/approvals.py`：`_variant()` 只捕获 `ContentNotFoundError`，存储故障回到 500。
+- 新增 11 项回归测试：`pulse/services/scheduler/tests/test_retry_reopen_schedule.py` 3 项、`pulse/api/tests/test_p1_consistency.py` 8 项。
+
+### 验证
+- 全仓 **1023 项全绿、0 xfail**（1.23.32 为 1012）。
+
 ## [1.23.32] — 2026-12-04
 
 ### 问题

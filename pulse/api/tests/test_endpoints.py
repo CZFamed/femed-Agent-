@@ -243,7 +243,7 @@ def test_9_post_account_oauth_does_not_fabricate_authorize_url(app):
     oauth = response.body["oauth"]
     assert oauth["status"] == "pending_configuration"
     assert oauth["authorize_url"] is None
-    assert set(oauth["missing"]) == {"client_id", "redirect_uri"}
+    assert set(oauth["missing"]) == {"client_id", "client_secret", "redirect_uri"}
 
 
 def test_10_delete_credential_revokes_and_suspends(app, identity, clock):
