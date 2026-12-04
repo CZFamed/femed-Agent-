@@ -22,6 +22,19 @@ from __future__ import annotations
 
 _UNSET: object = object()  #: 区分「没传 last_used」和「传了 None」
 
+#: 控制台单次 POST 的请求体上限。素材上传本身有 ``MAX_IMAGE_BYTES`` 把关，
+#: 这里再加一道传输层闸门：没有上限时一个伪造的 Content-Length 就能把
+#: 进程内存读空（``rfile.read(length)`` 会一直读到对方说停）。
+MAX_POST_BYTES = 256 * 1024 * 1024
+
+#: 拒绝请求时最多替客户端吞掉这么多字节，然后关连接。
+#: 不读会让 socket 里留着未读数据就 close，Windows 直接发 RST，客户端拿不到 403/413。
+_MAX_DRAIN_BYTES = 1024 * 1024
+
+#: 拒绝请求时读 body 的最长等待时间（秒）：对方声明了巨大 Content-Length
+#: 却几乎没发数据时，不能为了「读完」把请求线程挂住。
+_DRAIN_TIMEOUT = 0.5
+
 import hashlib
 import glob
 import json
@@ -432,8 +445,11 @@ PAGE_HTML = (
     "<button type='button' class='ghost' id='rules-reset'>恢复默认</button> "
     "<span class='hint' id='rules-msg'></span></div>"
     "</div></div><script>"
-    "function esc(v){var d=document.createElement('div');d.textContent=v==null?'':String(v);"
-    "return d.innerHTML;}"
+    # 转义必须覆盖引号：页面上有大量 data-* 属性与标题都用单引号包着文件名/品类名，
+    # 只靠 textContent 回读 innerHTML 的方法不转义引号，一个带引号的文件名就能闭合属性。
+    "function esc(v){var s=v==null?'':String(v);"
+    "return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')"
+    '.replace(/"/g,"&quot;").replace(/\'/g,"&#39;");}'
     "var visionTicket='';"
     "var categories=[];"
     "function optionHtml(value,label,selected){return \"<option value='\"+esc(value)+\"'\""
@@ -612,6 +628,14 @@ PAGE_HTML = (
     "t.getAttribute('data-kind'));return;}t=t.parentNode;}});}"
     "bindThumbPreview('assets');"
     "bindThumbPreview('recall-result');"
+    # 卡片按钮走事件委托：按钮由 innerHTML 拼出，asset_id 只经 esc 落进 data-*，
+    # 不再拼进 onclick 的 JS 字符串里（文件名带引号就不会形成注入点）
+    "function assetAction(e){var t=e.target;while(t&&t!==e.currentTarget){"
+    "if(t.getAttribute){var act=t.getAttribute('data-action');if(act){"
+    "var id=t.getAttribute('data-asset-id')||'';"
+    "if(act==='edit'){openEditor(id);}else if(act==='mark-used'){markUsed(id);}"
+    "else if(act==='remove'){removeAsset(id);}return;}}t=t.parentNode;}}"
+    "document.getElementById('assets').addEventListener('click',assetAction);"
     "document.getElementById('preview-close').addEventListener('click',closePreview);"
     "document.getElementById('preview').addEventListener('click',function(e){"
     "if(e.target===this){closePreview();}});"
@@ -630,9 +654,11 @@ PAGE_HTML = (
     "var rows=lastAssets.filter(assetMatches);"
     "box.innerHTML=rows.length?rows.map(function(a){"
     "var extra=\"<div class='asset-actions'>\""
-    "+\"<button type='button' onclick=\\\"openEditor('\"+a.asset_id+\"')\\\">编辑</button>\""
-    "+\"<button type='button' onclick=\\\"markUsed('\"+a.asset_id+\"')\\\">标记已用于内容</button>\""
-    "+\"<button type='button' class='danger' onclick=\\\"removeAsset('\"+a.asset_id+\"')\\\">删除</button>\""
+    "+\"<button type='button' data-action='edit' data-asset-id='\"+esc(a.asset_id)+\"'>编辑</button>\""
+    "+\"<button type='button' data-action='mark-used' data-asset-id='\"+esc(a.asset_id)"
+    "+\"'>标记已用于内容</button>\""
+    "+\"<button type='button' class='danger' data-action='remove' data-asset-id='\""
+    "+esc(a.asset_id)+\"'>删除</button>\""
     "+\"</div>\";return assetCard(a,extra);}).join('')"
     ":(\"<p class='muted'>没有匹配的素材，换个关键词或状态试试。</p>\");"
     "var count=document.getElementById('asset-count');"
@@ -888,15 +914,19 @@ PAGE_HTML = (
     "document.getElementById('caption-status').textContent='短文已复制到剪贴板。';});"
     # ---------- 按平台召回规则：随时改、随时恢复默认 ----------
     "var rulesState=null;var rulesPlatform='';"
-    "function att(v){return esc(v).replace(/\"/g,'&quot;');}"
+    # esc 已覆盖双引号，属性值统一走它即可（保留 att 这个名字给属性场景用）
+    "function att(v){return esc(v);}"
     "function splitTerms(text){return String(text||'').split(/[,，]/).map(function(s){"
     "return s.trim();}).filter(function(s){return !!s;});}"
     "function kindOptions(selected){return [['','不限'],['image','只图片'],['video','只视频']]"
     ".map(function(p){return optionHtml(p[0],p[1],selected||'');}).join('');}"
     "function rulesSlotHtml(item){var e=item.effective||{};var d=item.defaults||{};var o=e.order||0;"
-    "var defText=item.is_new?'（新增格：按需填写）':('（默认角色：'+esc(d.role)+'；默认品类：'+esc((d.processes||[]).join('、')||'不限')+'）');"
+    # defText 存**原文**：进 data-def 时转义一次，进 <span> 时再转义一次；
+    # 若先把 defText 转义好，二次转义会把 &amp; 当字面文本显示出来
+    "var defText=item.is_new?'（新增格：按需填写）':('（默认角色：'+(d.role||'')"
+    "+'；默认品类：'+((d.processes||[]).join('、')||'不限')+'）');"
     "var h=\"<div class='slot-rule' data-order='\"+o+\"' data-def='\"+att(defText)+\"'>\";"
-    "h+=\"<h4><span class='rs-handle' draggable='true' title='按住拖动，调整这一格的位置'>≡</span>第 \"+o+\" 格 <span class='rs-def'>\"+defText+\"</span>\";"
+    "h+=\"<h4><span class='rs-handle' draggable='true' title='按住拖动，调整这一格的位置'>≡</span>第 \"+o+\" 格 <span class='rs-def'>\"+esc(defText)+\"</span>\";"
     "h+=\"<button type='button' class='ghost rs-del'>删除这一格</button></h4>\";"
     "h+=\"<div class='row'><div class='field'><label>角色</label><input class='rs-role' value='\"+att(e.role||'')+\"' placeholder='\"+att(d.role||'')+\"'/></div>\";"
     "h+=\"<div class='field'><label>素材形态</label><select class='rs-kind'>\"+kindOptions(e.media_kind)+\"</select></div></div>\";"
@@ -1225,6 +1255,8 @@ class MediaConsoleApp:
             media_root=self.media_root,
             registry=self.registry,
             brand=self.config.brand,
+            # 换品类/删除素材时由 ingestor 自己通知冷却台账，避免同一件事两处各写一遍
+            ledger=self.ledger,
         )
 
     def assets(self, *, fresh: bool = False) -> list[MediaAsset]:
@@ -1957,14 +1989,11 @@ class MediaConsoleApp:
             raise ValueError("素材不存在或已删除")
         target_process = (process if process is not None else asset.process).strip()
         target_sub = (sub_process if sub_process is not None else asset.sub_process).strip()
-        old_id = asset.asset_id
         if (target_process, target_sub) != (asset.process, asset.sub_process):
+            # 换品类会换 asset_id；冷却台账的改挂由 ingestor 内部完成（见 move_asset）
             asset = self.ingestor.move_asset(
                 asset, process=target_process, sub_process=target_sub
             )
-            if asset.asset_id != old_id:
-                # 冷却记录跟着素材走，否则"改个品类"会把冷却状态弄丢
-                self.ledger.rename_asset(old_id, asset.asset_id, brand=self.config.brand)
         keyword_tuple: tuple[str, ...] | None = None
         if keywords is not None:
             items = (
@@ -1982,8 +2011,8 @@ class MediaConsoleApp:
         asset = self.asset_by_id(asset_id)
         if asset is None:
             raise ValueError("素材不存在或已删除")
+        # 冷却记录的清理由 ingestor 内部完成（见 delete_asset）
         trash = self.ingestor.delete_asset(asset)
-        self.ledger.forget(asset.asset_id, brand=self.config.brand)
         self.refresh_catalog()
         return {
             "ok": True,
@@ -2329,7 +2358,95 @@ class _Handler(ApiRouteMixin, BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - 标准库签名
         """静默访问日志。"""
 
+    # ---- 请求入口：Host/Origin 守卫 + 兜底异常 ----
+    #
+    # 控制台没有登录：任何能访问到这个端口的网页都能读素材清单、写素材、删素材。
+    # 因此必须挡两类浏览器侧攻击：
+    #   1. DNS 重绑定——evil.example 解析到 127.0.0.1，用 Host: evil.example 读本地服务；
+    #   2. 跨站请求——别的站点用表单/fetch 直接 POST 过来（无 Origin 校验时代码会照做）。
+    def _guard(self, *, mutate: bool) -> bool:
+        """通过返回 True；被拒绝时已经写好 403。"""
+        if not self.host_allowed():
+            self._reject("只接受本机地址访问（Host 头不是回环名或本机 IP）")
+            return False
+        if mutate and not self.origin_allowed():
+            self._reject("拒绝跨站请求（Origin 与 Host 不一致）")
+            return False
+        return True
+
+    def _reject(self, message: str, *, status: int = 403) -> None:
+        """回一个错误响应并**关掉这条连接**。
+
+        关连接前把客户端已经发来的 body 尽力读掉：socket 里留着未读数据就 close，
+        Windows 会直接发 RST，客户端看到的不是 403 而是 WinError 10053（响应被丢掉）。
+        只读一小段、且带短超时——对方声明了 256 MB 却只发了几字节时不能干等；
+        ``_MAX_DRAIN_BYTES`` 之外的数据不再读（那正是要防的事）。
+        """
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            sock = getattr(self, "connection", None)
+            previous_timeout: float | None = None
+            if sock is not None:
+                try:
+                    previous_timeout = sock.gettimeout()
+                    sock.settimeout(_DRAIN_TIMEOUT)
+                except OSError:
+                    sock = None
+            try:
+                self.rfile.read(min(length, _MAX_DRAIN_BYTES))
+            except (OSError, TimeoutError):
+                pass
+            finally:
+                if sock is not None and previous_timeout is not None:
+                    try:
+                        sock.settimeout(previous_timeout)
+                    except OSError:
+                        pass
+        self.close_connection = True
+        try:
+            self._send_json({"ok": False, "error": message}, status=status)
+        except OSError:
+            pass
+
+    def _run_guarded(self, handler: Any) -> None:
+        """跑一次请求；客户端断开静默忽略，其余未捕获异常回 500 而不是直接断连。"""
+        try:
+            handler()
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+        except Exception as exc:  # noqa: BLE001 - 兜底：不能把连接丢在半路
+            try:
+                self._send_json(
+                    {"ok": False, "error": f"服务内部错误：{type(exc).__name__}"},
+                    status=500,
+                )
+            except OSError:
+                pass
+
     def do_GET(self) -> None:  # noqa: N802 - 标准库命名
+        if not self._guard(mutate=False):
+            return
+        self._run_guarded(self._handle_get)
+
+    def do_POST(self) -> None:  # noqa: N802 - 标准库命名
+        if not self._guard(mutate=True):
+            return
+        self._run_guarded(self._handle_post)
+
+    def do_PATCH(self) -> None:  # noqa: N802 - 标准库命名
+        """审批与排期改动用 PATCH（契约 §7）；本进程直接转给接口层。"""
+        if not self._guard(mutate=True):
+            return
+        self._run_guarded(self._handle_patch)
+
+    def do_DELETE(self) -> None:  # noqa: N802 - 标准库命名
+        """凭据吊销用 DELETE（契约 §7）。"""
+        if not self._guard(mutate=True):
+            return
+        self._run_guarded(self._handle_delete)
+
+    def _handle_get(self) -> None:
         if self.try_handle_pipeline_api("GET"):
             return
         parsed = urlparse(self.path)
@@ -2375,11 +2492,16 @@ class _Handler(ApiRouteMixin, BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": False, "error": "not found"}, status=404)
 
-    def do_POST(self) -> None:  # noqa: N802 - 标准库命名
+    def _handle_post(self) -> None:
         if self.try_handle_pipeline_api("POST"):
             return
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_POST_BYTES:
+            self._reject(
+                f"请求体过大（{length} 字节，上限 {MAX_POST_BYTES}）", status=413
+            )
+            return
         body = self.rfile.read(length) if length else b""
         try:
             if path == "/api/assets":
@@ -2492,24 +2614,47 @@ class _Handler(ApiRouteMixin, BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json({"ok": False, "error": f"请求不合法：{exc}"}, status=400)
 
-    def do_PATCH(self) -> None:  # noqa: N802 - 标准库命名
+    def _handle_patch(self) -> None:
         """审批与排期改动用 PATCH（契约 §7）；本进程直接转给接口层。"""
         if self.try_handle_pipeline_api("PATCH"):
             return
         self._send_json({"ok": False, "error": "not found"}, status=404)
 
-    def do_DELETE(self) -> None:  # noqa: N802 - 标准库命名
+    def _handle_delete(self) -> None:
         """凭据吊销用 DELETE（契约 §7）。"""
         if self.try_handle_pipeline_api("DELETE"):
             return
         self._send_json({"ok": False, "error": "not found"}, status=404)
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - 标准库命名
+        """预检请求：只对同源页面发 CORS 许可头，跨站预检直接 403。
+
+        以前这里无条件回 `Access-Control-Allow-Origin: *`，等于替任意网页
+        打开了本机控制台的读接口（配合 Host 伪造还能绕过同源策略）。
+        """
+        if not self.host_allowed():
+            self._send_json(
+                {"ok": False, "error": "只接受本机地址访问（Host 头不是回环名或本机 IP）"},
+                status=403,
+            )
+            return
+        if not self.origin_allowed():
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
         self.send_header("Allow", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Actor")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Vary", "Origin")
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Actor")
+            self.send_header(
+                "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"
+            )
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def _pipeline_console(self) -> Any:
@@ -2728,6 +2873,14 @@ class _Handler(ApiRouteMixin, BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # 只回显同源 Origin：以前无条件下发 ACAO: *，任意网页都能读这个接口。
+            # getattr 兜底：单测里用裸 Stub 直接调 _send_bytes，没有 mixin 的这个方法。
+            cors = getattr(self, "cors_origin", None)
+            origin = cors() if callable(cors) else None
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, value)
             self.end_headers()

@@ -202,3 +202,42 @@ def test_options_preflight_is_supported(client):
 
     assert response.status_code == 204
     assert "POST" in response.headers["allow"]
+
+
+def test_cross_site_write_is_rejected(client):
+    """别的网页借用户浏览器 POST 进来必须 403；以前 ACAO: * 让它们连响应都能读。"""
+    response = client.post(
+        "/api/v1/briefs", json=BRIEF, headers={"Origin": "https://evil.example"}
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "cross_site_rejected"
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_foreign_host_is_rejected(client):
+    """Host: evil.example 是 DNS 重绑定的入口，必须 403。"""
+    response = client.get("/api/v1/accounts", headers={"Host": "evil.example"})
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "bad_host"
+
+
+def test_cross_site_preflight_grants_nothing(client):
+    response = client.options(
+        "/api/v1/briefs", headers={"Origin": "https://evil.example"}
+    )
+
+    assert response.status_code == 403
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_same_origin_cors_is_echoed_not_wildcard(client):
+    origin = str(client.base_url).rstrip("/")
+
+    response = client.get("/api/v1/accounts", headers={"Origin": origin})
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-origin"] != "*"
+

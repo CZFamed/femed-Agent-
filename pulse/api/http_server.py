@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import threading
 from dataclasses import dataclass
@@ -30,6 +31,26 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 #: 超限时最多再排空多少字节（超过就直接断连，避免被无限流拖住）
 MAX_DRAIN_BYTES = 32 * 1024 * 1024
 
+#: 这些主机名等价于"本机"。Host 头是别的域名时一律拒绝——那正是 DNS 重绑定的特征
+#: （攻击者把 evil.example 解析到 127.0.0.1，浏览器就带着 evil.example 的 Host 来读本地服务）。
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+_INLINE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def split_host_port(value: str) -> tuple[str, str]:
+    """把 ``Host`` / ``Origin`` 里的 ``host[:port]`` 拆开，兼容 IPv6 方括号写法。"""
+    text = str(value or "").strip().lower()
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return text, ""
+        return text[: end + 1], text[end + 1 :].lstrip(":")
+    if text.count(":") == 1:
+        host, _, port = text.partition(":")
+        return host, port
+    return text, ""
+
 
 class ApiRouteMixin:
     """把 `/api/v1/*` 交给 `ApiApp.handle()`（供多个 HTTP 适配复用）。
@@ -39,6 +60,13 @@ class ApiRouteMixin:
     契约 §7 的 11 个端点直接暴露在同一进程里，页面因此可以用真实 HTTP 调后端。
 
     注入方式二选一：类属性 `pipeline_app`（推荐）或 `app`（纯 API 服务用这个名字）。
+
+    这里还放了三件**所有本地 HTTP 适配都要做**的事（控制台与纯 API 共用）：
+
+    1. ``host_allowed()``：Host 头必须是回环名或 IP 字面量，挡住 DNS 重绑定；
+    2. ``origin_allowed()``：写请求的 Origin 必须与 Host 同源，挡住跨站表单/脚本；
+    3. ``cors_origin()``：只回显同源 Origin，**不再发 ``Access-Control-Allow-Origin: *``**
+       （通配符等于允许任意网站读控制台返回的素材清单与路径）。
     """
 
     #: ApiApp 实例；由 create_server / PulseHttpServer 注入
@@ -48,6 +76,70 @@ class ApiRouteMixin:
 
     def _pipeline_app(self) -> Any:
         return getattr(self, "pipeline_app", None) or getattr(self, "app", None)
+
+    # ---- 本地服务的安全边界（Host / Origin / CORS） ----
+
+    def _server_ports(self) -> set[str]:
+        """本服务实际监听的端口集合：Host 头里的端口必须落在其中。"""
+        address = getattr(getattr(self, "server", None), "server_address", None)
+        if not isinstance(address, tuple) or len(address) < 2:
+            return set()
+        try:
+            return {str(int(address[1]))}
+        except (TypeError, ValueError):
+            return set()
+
+    def host_allowed(self) -> bool:
+        """Host 头校验：只接受回环名或 IP 字面量，且端口必须是本服务端口。
+
+        ``curl`` 这类不带 Host 的 HTTP/1.0 客户端放行（Host 缺失时浏览器同源策略也不成立）。
+        """
+        raw = str(self.headers.get("Host") or "")  # type: ignore[attr-defined]
+        if not raw.strip():
+            return True
+        host, port = split_host_port(raw)
+        ports = self._server_ports()
+        if port and ports and port not in ports:
+            return False
+        if host in LOOPBACK_HOSTS:
+            return True
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False  # 域名一律拒绝：本地服务不需要靠域名访问
+        return True
+
+    def origin_allowed(self) -> bool:
+        """写请求的 Origin 必须与 Host 同源；没有 Origin（curl/脚本）时放行。
+
+        浏览器发跨站表单或跨站 fetch 时一定会带 Origin，这里挡住它们；
+        ``file://`` 与沙箱 iframe 的 ``Origin: null`` 也算跨站，一并拒绝。
+        """
+        origin = str(self.headers.get("Origin") or "").strip()  # type: ignore[attr-defined]
+        if not origin:
+            return True
+        scheme, _, rest = origin.partition("://")
+        if not rest or scheme.lower() not in {"http", "https"}:
+            return False
+        host = str(self.headers.get("Host") or "").strip()  # type: ignore[attr-defined]
+        origin_hostport = rest.split("/", 1)[0].lower()
+        if host and origin_hostport == host.lower():
+            return True
+        origin_host, origin_port = split_host_port(origin_hostport)
+        ports = self._server_ports()
+        if origin_port and ports and origin_port not in ports:
+            return False
+        return origin_host in LOOPBACK_HOSTS
+
+    def cors_origin(self) -> str | None:
+        """同源请求的 Origin（用于回显）；不同源返回 None，绝不发通配符。"""
+        origin = str(self.headers.get("Origin") or "").strip()  # type: ignore[attr-defined]
+        return origin if origin and self.origin_allowed() else None
+
+    def _send_guard_error(self, *, code: str, message: str) -> None:
+        """Host/Origin 不通过时的统一 403（子类可覆写以换错误体格式）。"""
+        self._write(ApiResponse(403, {"error": {"code": code, "message": message, "details": {}}}))
+
 
     def try_handle_pipeline_api(self, method: str) -> bool:
         """路径属于 `/api/v1/*` 时处理并返回 True；否则返回 False（交给宿主路由）。"""
@@ -65,6 +157,20 @@ class ApiRouteMixin:
     def _handle_api_request(self, app: Any, method: str, parsed: Any) -> None:
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         length = int(self.headers.get("Content-Length") or 0)  # type: ignore[attr-defined]
+        if not self.host_allowed():
+            self._reject_before_read(
+                length,
+                code="bad_host",
+                message="Host 头不是本机地址，已拒绝（防止 DNS 重绑定读到本地服务）",
+            )
+            return
+        if method not in _INLINE_METHODS and not self.origin_allowed():
+            self._reject_before_read(
+                length,
+                code="cross_site_rejected",
+                message="拒绝跨站写请求（Origin 与 Host 不一致）；请从控制台页面或本机脚本调用",
+            )
+            return
         if length > MAX_BODY_BYTES:
             # 关键顺序：**先把客户端发来的 body 排空，再回响应**。
             # 否则客户端还在发数据、服务端已经写了响应并关连接，客户端会看到
@@ -99,6 +205,15 @@ class ApiRouteMixin:
         response = app.handle(method, parsed.path, body=body, query=query, actor=str(actor))
         self._write(response)
 
+    def _reject_before_read(self, length: int, *, code: str, message: str) -> None:
+        """拒绝请求前先把 body 排空，避免客户端只看到"连接被重置"。"""
+        if length > 0:
+            self._drain(length)
+        self._write(
+            ApiResponse(403, {"error": {"code": code, "message": message, "details": {}}}),
+            close=True,
+        )
+
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)  # type: ignore[attr-defined]
         if length <= 0:
@@ -129,8 +244,12 @@ class ApiRouteMixin:
         self.send_response(response.status)  # type: ignore[attr-defined]
         self.send_header("Content-Type", "application/json; charset=utf-8")  # type: ignore[attr-defined]
         self.send_header("Content-Length", str(len(payload)))  # type: ignore[attr-defined]
-        # 本地服务，允许控制台页面直连；生产部署应在网关层收敛 CORS
-        self.send_header("Access-Control-Allow-Origin", "*")  # type: ignore[attr-defined]
+        self.send_header("X-Content-Type-Options", "nosniff")  # type: ignore[attr-defined]
+        # 只回显**同源** Origin：以前的 "*" 等于允许任意网页读控制台返回的素材清单与磁盘路径
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)  # type: ignore[attr-defined]
+            self.send_header("Vary", "Origin")  # type: ignore[attr-defined]
         if close:
             self.send_header("Connection", "close")  # type: ignore[attr-defined]
             self.close_connection = True  # type: ignore[attr-defined]
@@ -183,11 +302,38 @@ class PulseRequestHandler(ApiRouteMixin, BaseHTTPRequestHandler):
         )
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - 预检请求
+        if not self.host_allowed():
+            self._write(
+                ApiResponse(
+                    403,
+                    {
+                        "error": {
+                            "code": "bad_host",
+                            "message": "Host 头不是本机地址，已拒绝",
+                            "details": {},
+                        }
+                    },
+                )
+            )
+            return
+        if not self.origin_allowed():
+            # 跨站预检不给任何 CORS 许可头，浏览器随即放弃这次跨站请求
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
         self.send_header("Allow", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Actor")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Vary", "Origin")
+        origin = self.cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Actor")
+            self.send_header(
+                "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"
+            )
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
 

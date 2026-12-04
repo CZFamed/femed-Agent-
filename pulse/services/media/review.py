@@ -233,7 +233,9 @@ class MediaReviewEntry:
     """一次发布里的一张素材：它叫什么、许可什么状态、认出过什么。"""
 
     file_name: str
-    license_status: str = "owned"
+    #: 默认是**空**而不是 "owned"：没登记许可就是没登记，必须由评估环节拦下来。
+    #: 以前默认 "owned" 等于"没填就当作自有素材"，一张来源不明的图能直接过闸。
+    license_status: str = ""
     asset_id: str = ""
     review_flags: tuple[str, ...] = ()
     review_source: str = ""

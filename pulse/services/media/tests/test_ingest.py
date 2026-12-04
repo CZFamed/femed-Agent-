@@ -14,6 +14,7 @@ from pulse.services.media.ingest import (
     MediaIngestor,
     UnsupportedMediaError,
 )
+from pulse.services.media.ledger import RecallLedger
 from pulse.services.media.registry import MediaRegistry
 
 NOW = datetime(2026, 9, 11, 8, 0, tzinfo=timezone.utc)
@@ -508,3 +509,76 @@ def test_review_flags_survive_description_edit(tmp_path) -> None:
 
     text = Path(updated.description_path).read_text(encoding="utf-8")
     assert 'review_flags: ["safety_issue"]' in text
+
+
+# ---------- 换品类 / 删除 时，召回冷却台账必须跟着走 ----------
+
+
+def _ledger_ingestor(tmp_path) -> tuple[MediaIngestor, RecallLedger]:
+    rag_root = tmp_path / "RAG知识库" / "图片描述"
+    media_root = tmp_path / "菲美得产品图片"
+    ledger = RecallLedger(tmp_path / "ledger.sqlite3")
+    ingestor = MediaIngestor(
+        rag_root=rag_root,
+        media_root=media_root,
+        registry=MediaRegistry(rag_root / "_媒体登记表.json"),
+        ledger=ledger,
+    )
+    return ingestor, ledger
+
+
+def test_move_asset_rehomes_cooldown_records_to_the_new_id(tmp_path) -> None:
+    """换品类会换 asset_id；冷却记录留在旧 id 上就成了查不到的孤儿。"""
+    ingestor, ledger = _ledger_ingestor(tmp_path)
+    asset = ingestor.add_image(
+        file_name="IMG_MOVE.jpg",
+        process="铸件",
+        sub_process="阀体",
+        data=JPEG,
+        summary="阀体实拍",
+        added_at=NOW,
+    )
+    assert ledger.mark_used(
+        asset.asset_id, brand=ingestor.brand, content_id="c_1", used_at=NOW
+    )
+
+    moved = ingestor.move_asset(asset, process="加工件", sub_process="机床件")
+
+    assert moved.asset_id != asset.asset_id
+    assert ledger.usage_count(asset.asset_id, brand=ingestor.brand) == 0
+    assert ledger.usage_count(moved.asset_id, brand=ingestor.brand) == 1
+    assert ledger.last_used_at(moved.asset_id, brand=ingestor.brand) == NOW
+
+
+def test_delete_asset_forgets_cooldown_records(tmp_path) -> None:
+    ingestor, ledger = _ledger_ingestor(tmp_path)
+    asset = ingestor.add_image(
+        file_name="IMG_GONE.jpg",
+        process="铸件",
+        sub_process="阀体",
+        data=JPEG,
+        summary="阀体实拍",
+        added_at=NOW,
+    )
+    ledger.mark_used(asset.asset_id, brand=ingestor.brand, used_at=NOW)
+
+    ingestor.delete_asset(asset)
+
+    assert ledger.usage_count(asset.asset_id, brand=ingestor.brand) == 0
+
+
+def test_ingestor_without_ledger_still_moves_and_deletes(tmp_path) -> None:
+    """台账是可选依赖：没接台账时换品类/删除不能因为 None 崩掉。"""
+    ingestor = make_ingestor(tmp_path)
+    asset = ingestor.add_image(
+        file_name="IMG_NOLEDGER.jpg",
+        process="铸件",
+        sub_process="阀体",
+        data=JPEG,
+        summary="阀体实拍",
+        added_at=NOW,
+    )
+
+    moved = ingestor.move_asset(asset, process="加工件", sub_process="机床件")
+    assert moved.asset_id != asset.asset_id
+    assert ingestor.delete_asset(moved).is_dir()

@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from pulse.console.media_console import (
+    MAX_POST_BYTES,
     PAGE_HTML,
     MediaConsoleApp,
     VisionRequiredError,
@@ -424,6 +425,97 @@ def _serve(app) -> tuple[object, str, int, threading.Thread]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, server.server_address[0], server.server_address[1], thread
+
+
+def _stop(server, thread: threading.Thread) -> None:
+    server.shutdown()
+    thread.join(5)
+
+
+# ---------- HTTP 边界：不让别的网页借浏览器打这个控制台 ----------
+
+
+def test_console_rejects_cross_site_write(tmp_path) -> None:
+    """别的站点用 fetch/表单 POST 过来时必须 403，且不给 CORS 许可头。
+
+    控制台没有登录，任何网页都能访问 127.0.0.1；不做 Origin 校验的话，
+    用户打开一个恶意页面，那个页面就能删素材、改规则。
+    """
+    app = make_app(tmp_path, threshold=1, require_vision=False)
+    server, host, port, thread = _serve(app)
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/usage",
+            body=b'{"asset_id":"b_x"}',
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://evil.example",
+            },
+        )
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        assert response.status == 403
+        assert "跨站" in payload["error"]
+        assert response.getheader("Access-Control-Allow-Origin") is None
+    finally:
+        _stop(server, thread)
+
+
+def test_console_rejects_dns_rebinding_host(tmp_path) -> None:
+    """Host 是外部域名时必须 403：这是 DNS 重绑定读取本机服务的入口。"""
+    app = make_app(tmp_path, threshold=1, require_vision=False)
+    server, host, port, thread = _serve(app)
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/api/ping", headers={"Host": "evil.example"})
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        assert response.status == 403
+        assert "本机地址" in payload["error"]
+    finally:
+        _stop(server, thread)
+
+
+def test_console_echoes_only_same_origin_cors(tmp_path) -> None:
+    """同源 GET 回显 Origin；没有 Origin 时不下发 ACAO，绝不再出现 ``*``。"""
+    app = make_app(tmp_path, threshold=1, require_vision=False)
+    server, host, port, thread = _serve(app)
+    try:
+        origin = f"http://{host}:{port}"
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/api/ping", headers={"Origin": origin})
+        same = conn.getresponse()
+        same.read()
+        assert same.getheader("Access-Control-Allow-Origin") == origin
+        assert same.getheader("Vary") == "Origin"
+
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/api/ping")
+        bare = conn.getresponse()
+        bare.read()
+        assert bare.getheader("Access-Control-Allow-Origin") is None
+    finally:
+        _stop(server, thread)
+
+
+def test_console_rejects_oversized_body_before_reading_it(tmp_path) -> None:
+    """声明了超限的 Content-Length 就直接 413，不能先按声明值把内存读空。"""
+    app = make_app(tmp_path, threshold=1, require_vision=False)
+    server, host, port, thread = _serve(app)
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.putrequest("POST", "/api/usage")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(MAX_POST_BYTES + 1))
+        conn.endheaders()
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        assert response.status == 413
+        assert "过大" in payload["error"]
+    finally:
+        _stop(server, thread)
 
 
 def test_http_singleton_category_keeps_manual_choice_and_ingests(tmp_path) -> None:

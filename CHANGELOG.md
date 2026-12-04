@@ -1,3 +1,37 @@
+## [1.23.29] — 2026-12-04
+
+### 控制台拒绝跨站写入与 DNS 重绑定；复核不再默认「自有素材」；冷却台账跟着素材走
+
+**问题**
+
+- 控制台页面把 `asset_id`、文件名直接拼进 `onclick=` 和单引号属性，而 `esc()`
+  只转义 `& < >`：素材名里带一个单引号就能注入脚本（存储型 XSS）。
+- 两个 HTTP 服务都无条件下发 `Access-Control-Allow-Origin: *`，写接口也不校验
+  `Origin` / `Host`：任意网页都能读本机控制台返回的素材清单与磁盘路径；
+  DNS 重绑定还能让恶意页面以为自己在访问本机。
+- `MediaReviewEntry.license_status` 默认 `"owned"`：漏登记许可的素材被当成自有素材
+  直接放行，FR-5 的许可闸门等于没关。
+- 换品类会换 `asset_id`、删除会把素材移走，但 `MediaIngestor` 没有通知召回冷却台账，
+  台账里留下指向不存在素材的孤儿记录。
+
+**改动**
+
+- `esc()` 改为同时转义 `& < > " '`；`renderAssets` 的内联 `onclick` 改成
+  `data-action` + 事件委托；单引号属性里的值统一走 `att()`。
+- `ApiRouteMixin` 新增 `host_allowed()` / `origin_allowed()` / `cors_origin()`：
+  Host 只接受回环名或 IP 字面量且端口必须是本服务端口；写请求 Origin 必须同源；
+  CORS 改为回显同源 Origin（不再有 `*`），跨站预检直接 403；控制台 POST 增加
+  `MAX_POST_BYTES`（256 MB）传输层上限，超限回 413 且不读 body。
+- `MediaReviewEntry.license_status` 默认改为 `""`，未登记由 `assess_publish` 拦下。
+- `MediaIngestor` 增加可选 `ledger=`：`move_asset` 换 id 时 `rename_asset`，
+  `delete_asset` 时 `forget`；控制台改为把台账交给 ingestor，删掉应用层重复调用。
+
+**验证**
+
+- 新增 12 项测试（跨站写入 / 伪造 Host / 同源 CORS 回显 / 超大 body、API 层同类四条、
+  复核默认值回归、冷却记录随换品类改挂、随删除清理、无台账时仍可移动删除）；
+  全仓 986 项全绿（1.23.28 为 974）。
+
 ## [1.23.28] — 2026-12-04
 
 ### 入库先查冲突再落盘；品类名禁止路径穿越；VK 双语默认俄中

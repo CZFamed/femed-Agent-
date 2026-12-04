@@ -109,9 +109,21 @@ def test_empty_license_is_treated_as_unrecorded_and_blocks() -> None:
     assert "未登记" in decision.summary()
 
 
+def test_entry_defaults_to_unrecorded_and_blocks() -> None:
+    """回归：``license_status`` 曾经默认 "owned"，等于"漏填许可就当自有素材"。
+
+    默认值必须是空串，交给 ``assess_publish`` 按"未登记"拦下（FR-5）。
+    """
+    entry = MediaReviewEntry(file_name="unknown.jpg")
+    assert entry.license_status == ""
+    decision = assess_publish([entry])
+    assert decision.allowed is False
+    assert decision.blocking[0].rule == "copyright.license_pending"
+
+
 def test_customer_document_blocks_publish_and_cannot_be_overridden() -> None:
     decision = assess_publish(
-        [MediaReviewEntry(file_name="bench.jpg", review_flags=(REVIEW_CUSTOMER_DOC,))]
+        [MediaReviewEntry(file_name="bench.jpg", license_status="owned", review_flags=(REVIEW_CUSTOMER_DOC,))]
     )
     assert decision.allowed is False
     assert decision.blocking[0].rule == "copyright.customer_document"
@@ -122,7 +134,7 @@ def test_customer_document_blocks_publish_and_cannot_be_overridden() -> None:
 
 def test_safety_issue_blocks_publish_but_can_be_overridden() -> None:
     decision = assess_publish(
-        [MediaReviewEntry(file_name="grinder.jpg", review_flags=(REVIEW_SAFETY,))]
+        [MediaReviewEntry(file_name="grinder.jpg", license_status="owned", review_flags=(REVIEW_SAFETY,))]
     )
     assert decision.allowed is False
     assert decision.decision == "block"
@@ -134,7 +146,7 @@ def test_safety_issue_blocks_publish_but_can_be_overridden() -> None:
 
 def test_third_party_mark_only_warns_and_does_not_force_review() -> None:
     decision = assess_publish(
-        [MediaReviewEntry(file_name="plate.jpg", review_flags=(REVIEW_THIRD_PARTY_MARK,))]
+        [MediaReviewEntry(file_name="plate.jpg", license_status="owned", review_flags=(REVIEW_THIRD_PARTY_MARK,))]
     )
     assert decision.allowed is True
     assert decision.decision == "warn"

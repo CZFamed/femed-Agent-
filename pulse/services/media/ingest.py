@@ -48,6 +48,7 @@ from pulse.services.media.config import (
     normalize_source_type,
     requires_authorization,
 )
+from pulse.services.media.ledger import RecallLedger
 from pulse.services.media.metadata import MetadataReport, strip_metadata
 from pulse.services.media.registry import MediaRegistry
 from pulse.services.media.psd import PSD_SUFFIXES
@@ -152,12 +153,16 @@ class MediaIngestor:
         registry: MediaRegistry,
         brand: str = BRAND_NAME,
         max_bytes: int = MAX_IMAGE_BYTES,
+        ledger: RecallLedger | None = None,
     ) -> None:
         self.rag_root = Path(rag_root)
         self.media_root = Path(media_root)
         self.registry = registry
         self.brand = brand
         self.max_bytes = max_bytes
+        #: 召回冷却台账（可选）。素材换 id / 被删时必须通知它：
+        #: 否则台账里留下指向空素材的记录，冷却期变成"永远冷却一个不存在的 id"。
+        self.ledger = ledger
 
     # ---------- 对外入口 ----------
     def add_media(
@@ -603,6 +608,8 @@ class MediaIngestor:
                 sub_process=target_sub,
                 source_path=str(media_dst),
             )
+            # 换品类会换 asset_id：冷却台账必须跟着改挂，否则旧 id 的冷却记录成了孤儿
+            self._notify_ledger_rename(asset.asset_id, new_id)
         provenance = _provenance(header, asset)
         return MediaAsset(
             asset_id=new_id,
@@ -669,9 +676,23 @@ class MediaIngestor:
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         self.registry.remove(asset.asset_id)
+        # 素材没了，冷却记录也不该再留着（否则台账里挂着查不到的 id）
+        self._notify_ledger_forget(asset.asset_id)
         if desc.parent.is_dir():
             self.rebuild_index(desc.parent, process=asset.process, sub_process=asset.sub_process)
         return trash
+
+    def _notify_ledger_rename(self, old_id: str, new_id: str) -> None:
+        """把召回冷却台账里的旧 id 改挂到新 id（没接台账时什么也不做）。"""
+        if self.ledger is None or not old_id or not new_id or old_id == new_id:
+            return
+        self.ledger.rename_asset(old_id, new_id, brand=self.brand)
+
+    def _notify_ledger_forget(self, asset_id: str) -> None:
+        """素材被删时清掉它的冷却记录（没接台账时什么也不做）。"""
+        if self.ledger is None or not asset_id:
+            return
+        self.ledger.forget(asset_id, brand=self.brand)
 
 
 def description_details(body: str) -> str:
