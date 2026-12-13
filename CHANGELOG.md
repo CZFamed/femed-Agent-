@@ -1,3 +1,19 @@
+## [1.23.37] — 2026-12-13
+
+### 问题
+- V1.23.36 的抽帧修复**没有测试保护**：当时 6 项红是因为用例真的调了 ffmpeg、撞上本机 ffmpeg 对 `%TEMP%`（C: 盘）没有写权限。若有人把实现改回"ffmpeg 写临时 JPEG"，这台机器会红、别人机器仍是绿的——缺陷靠环境发现，不靠测试发现。
+
+### 改动
+- `pulse/services/media/tests/test_video.py` 新增 2 项与环境无关的守护测试：
+  - `test_extract_frames_pipes_frames_to_stdout`：用假 `subprocess` 断言命令行必须是 `-f image2pipe -vcodec mjpeg -`、结尾是 stdout、不带 `-y`、没有任何 `.jpg` 目标文件；
+  - `test_extract_frames_does_not_need_writable_temp_dir`：把模块级 `tempfile` 换成"一碰就炸"的替身，抽帧仍必须成功——任何机器上只要实现回退到临时文件就红。
+- 反向验证：临时切回 `b0802c2` 的旧实现，两项守护测试均失败；恢复后全绿。
+
+### 验证
+- 全仓 1058 项全绿（媒体域 272）；视频链路不再依赖 `%TEMP%` 可写。
+
+---
+
 ## [1.23.36] — 2026-12-13
 
 ### 问题

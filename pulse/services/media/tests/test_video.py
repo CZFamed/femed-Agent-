@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from pulse.services.media.describe import VisionConfig, probe_image
+from pulse.services.media import video as video_module
 from pulse.services.media.video import (
     DEFAULT_FRAME_COUNT,
     DEFAULT_FRAME_WIDTH,
@@ -115,3 +117,56 @@ def test_video_config_defaults_keep_cost_low() -> None:
     config = VisionConfig()
     assert config.video_frames == 4
     assert config.video_frame_width == 768
+
+
+def test_extract_frames_pipes_frames_to_stdout(monkeypatch) -> None:
+    """回归保护（2026-12-13）：静帧必须从 ffmpeg 的 stdout 取，不许写成磁盘文件。
+
+    部分 Windows 机器上 ffmpeg 子进程对 `%TEMP%`（C: 盘）没有写权限，落盘写法在
+    那些机器上必红、在别的机器上却是绿的——靠真实 ffmpeg 跑的用例抓不到这种回归。
+    这里用假 subprocess 直接断言命令行形状，任何机器上结果都一致。
+    """
+
+    class _FakeRun:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def __call__(self, command, **kwargs):
+            self.calls.append(list(command))
+            stdout = b"\xff\xd8" + bytes([len(self.calls)])
+            return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+    fake = _FakeRun()
+    monkeypatch.setattr(video_module.subprocess, "run", fake)
+    frames = extract_frames(SAMPLE, count=2, width=160, duration_s=1.0)
+
+    assert frames == [b"\xff\xd8\x01", b"\xff\xd8\x02"]
+    assert len(fake.calls) == 2
+    for command in fake.calls:
+        assert command[-1] == "-", f"抽帧输出必须是 stdout 而不是文件：{command}"
+        assert "-f" in command and "image2pipe" in command, command
+        assert "mjpeg" in command, command
+        assert "-y" not in command, "写文件才会带 -y；我们不该再创建帧文件"
+        assert not any(
+            str(arg).lower().endswith((".jpg", ".jpeg")) for arg in command
+        ), f"抽帧命令里出现了 JPEG 目标文件：{command}"
+
+
+def test_extract_frames_does_not_need_writable_temp_dir(monkeypatch) -> None:
+    """回归保护：抽帧链路不得依赖临时目录（本机 ffmpeg 对 `%TEMP%` 无写权限）。
+
+    把模块里的 `tempfile` 换成"一碰就炸"的替身：一旦有人把实现改回"ffmpeg 写临时
+    JPEG、Python 再读"，这里在任何机器上都会失败，而不是只在这台 Windows 上失败。
+    """
+
+    class _ForbiddenTemp:
+        def __getattr__(self, name: str):
+            raise AssertionError(
+                f"抽帧不应使用 tempfile.{name}：静帧必须走 ffmpeg stdout 管道"
+            )
+
+    monkeypatch.setattr(video_module, "tempfile", _ForbiddenTemp())
+    frames = extract_frames(SAMPLE, count=2, width=160)
+
+    assert len(frames) == 2
+    assert all(frame.startswith(b"\xff\xd8") for frame in frames)
