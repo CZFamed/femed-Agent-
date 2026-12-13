@@ -167,41 +167,46 @@ def extract_frames(
     offsets = frame_offsets(total or 0.0, count)
 
     frames: list[bytes] = []
-    with tempfile.TemporaryDirectory(prefix="pulse-frames-") as tmp:
-        for index, offset in enumerate(offsets):
-            target = Path(tmp) / f"frame_{index:02d}.jpg"
-            command = [
-                exe,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{max(offset, 0.0):.2f}",
-                "-i",
-                str(path),
-                "-frames:v",
-                "1",
-                "-vf",
-                f"scale={max(width, 64)}:-2",
-                "-q:v",
-                str(quality),
-                "-y",
-                str(target),
-            ]
-            try:
-                completed = subprocess.run(
-                    command, capture_output=True, timeout=FRAME_TIMEOUT_S, check=False
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise VideoFramesError(
-                    f"抽帧超时（第 {index + 1} 帧，位置 {offset:.1f} 秒）"
-                ) from exc
-            if completed.returncode != 0 or not target.is_file():
-                detail = (completed.stderr or b"").decode("utf-8", "replace").strip()[:200]
-                raise VideoFramesError(
-                    f"抽帧失败（第 {index + 1} 帧）：{detail or 'ffmpeg 返回非零'}"
-                )
-            frames.append(target.read_bytes())
+    for index, offset in enumerate(offsets):
+        # 静帧直接走 stdout 管道，不落临时文件：部分 Windows 机器上 ffmpeg 没有
+        # %TEMP% 的写权限（2026-12-13 实测 `Could not open file ... I/O error`），
+        # 而同一目录 Python 可以写；管道输出既绕开该问题，也少一次落盘/读盘。
+        command = [
+            exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{max(offset, 0.0):.2f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale={max(width, 64)}:-2",
+            "-q:v",
+            str(quality),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, timeout=FRAME_TIMEOUT_S, check=False
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VideoFramesError(
+                f"抽帧超时（第 {index + 1} 帧，位置 {offset:.1f} 秒）"
+            ) from exc
+        frame = completed.stdout or b""
+        if completed.returncode != 0 or not frame.startswith(b"\xff\xd8"):
+            detail = (completed.stderr or b"").decode("utf-8", "replace").strip()[:200]
+            raise VideoFramesError(
+                f"抽帧失败（第 {index + 1} 帧）：{detail or 'ffmpeg 返回非零'}"
+            )
+        frames.append(frame)
     if not frames:
         raise VideoFramesError("没有抽到任何帧")
     return frames

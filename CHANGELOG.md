@@ -1,3 +1,15 @@
+## [1.23.36] — 2026-12-13
+
+### 问题
+- 视频抽帧把 JPEG 落到系统 `%TEMP%`：部分 Windows 机器上 ffmpeg 子进程没有该目录的写权限（`Could not open file ... I/O error`），而 Python 进程本身能写，于是 `pytest -q` 出现 6 项红（`test_video.py` 3 项、`test_media_console.py` 视频链路 3 项），控制台视频上传/识别在这类机器上也无法工作。
+
+### 改动
+- `pulse/services/media/video.py`：`extract_frames()` 改为 `-f image2pipe -vcodec mjpeg -` 直接读 stdout 取静帧，不再创建临时 JPEG 文件；按 `FF D8` 头校验结果。`extract_frames_from_bytes()` 仍落一次临时输入文件（ffmpeg 读该目录正常）。
+
+### 验证
+- 直接 `& .\.venv\Scripts\python.exe -m pytest -q`（不设 TEMP 覆盖）→ **1056 项全绿、0 xfail**；此前 6 项红的用例单独跑 15 项全绿。
+
+---
 ## [1.23.35] — 2026-12-05
 
 ### 问题
