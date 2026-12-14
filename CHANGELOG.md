@@ -1,3 +1,23 @@
+## [1.23.40] — 2026-12-14
+
+### 问题
+- 用户报「「生成短文」的回调问题仍然存在」（2026-12-14）。复核当前源码后确认：1.23.38/1.23.39 的回调修复都在，且页面逻辑上已不存在"生成短文冲掉导出结果"的路径。
+- 真正的根因是**用户一直在看旧进程的页面**：`127.0.0.1:8765` 上运行的是 08:46 启动的 1.23.37 旧进程（`/api/state` 返回 `version=1.23.37`），它服务的页面没有 `syncPickButtons()`、`uiGen`、`exportedStatusText` 等新代码；用户只是刷新旧标签页，浏览器拿到的仍是旧页面，看起来就像"修复没生效"。
+- 启动器原本只在**新启动**时用 `plan_start()` 拦截"同版本/旧版本"进程；对一个已经跑着的旧进程，不重启服务就没有任何提示。
+
+### 改动
+- `pulse/console/media_console.py`：
+  - 新增 `_read_disk_version(project_root)`：读仓库 `pyproject.toml` 的版本号；
+  - `state()` 增加 `code_version`（磁盘版本）与 `stale_code`（磁盘版本与运行中 `pulse.__version__` 不一致）；
+  - 页面顶部新增 `#code-stale` 红色横幅：检测到过期代码时提示"控制台代码已更新到 X，当前窗口运行的还是 vY：请关闭这个控制台窗口后重新启动，再刷新本页"。
+- `pulse/console/tests/test_media_console.py`：新增 3 项测试——磁盘版本必须与 package 版本一致；磁盘版本更新时 `state()` 给出 `stale_code=True`；页面必须渲染该横幅并读取 `stale_code`。
+
+### 验证
+- 控制台 209 项全绿；页面内嵌 JS 通过 `node --check`；全仓 1071 项全绿。
+- 复现与确认：旧进程 `/api/state` 的 `version` 为 1.23.37、页面不含 `uiGen`；新版本页面含 `uiGen` 与 `#code-stale`，重启后 `/api/state` 返回 `stale_code=false`。
+
+---
+
 ## [1.23.39] — 2026-12-14
 
 ### 问题

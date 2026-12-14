@@ -128,6 +128,42 @@ def test_state_exposes_running_version(tmp_path) -> None:
     assert make_app(tmp_path).state()["version"] == pulse.__version__
 
 
+def test_disk_version_matches_package_version() -> None:
+    """磁盘 pyproject 的版本必须与 package 版本一致（版本守护的三处之一）。"""
+    import pulse
+
+    from pulse.console.media_console import _read_disk_version
+
+    root = Path(pulse.__file__).resolve().parents[1]
+    assert _read_disk_version(root) == pulse.__version__
+
+
+def test_state_flags_outdated_running_code(tmp_path) -> None:
+    """磁盘代码比运行进程新时，state 必须给出 stale_code=True 与磁盘版本。"""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "pulse"\nversion = "0.0.1"\n', encoding="utf-8"
+    )
+    _seed_categories(tmp_path / "RAG知识库" / "图片描述")
+    app = MediaConsoleApp(
+        rag_root=tmp_path / "RAG知识库" / "图片描述",
+        media_root=tmp_path / "菲美得产品图片",
+        ledger_path=tmp_path / "ledger.sqlite3",
+        describer=StubDescriber(),
+        require_vision=False,
+        env_root=tmp_path,
+    )
+    state = app.state()
+    assert state["code_version"] == "0.0.1"
+    assert state["stale_code"] is True
+
+
+def test_page_warns_when_running_code_is_outdated() -> None:
+    """页面必须展示"代码已更新、请重启"的横幅，并读取 state 的过期标记。"""
+    assert "id='code-stale'" in PAGE_HTML
+    assert "d.stale_code" in PAGE_HTML
+    assert "请关闭这个控制台窗口后重新启动" in PAGE_HTML
+
+
 def test_upload_then_recall_then_mark_used(tmp_path) -> None:
     app = make_app(tmp_path, threshold=1)
     result = app.upload(

@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import threading
+import tomllib
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -248,6 +249,8 @@ PAGE_HTML = (
     "前往内容流水线（审批台）→</a></p>"
     "</header><main>"
     "<div id='banner' class='banner ok'>加载中…</div>"
+    # 运行中的进程 import 的是启动那一刻的代码；磁盘上的版本更新后，页面必须提醒重启
+    "<div class='banner red' id='code-stale' style='display:none'></div>"
     "<div class='cards' id='cards'></div>"
     "<section><h2>三步上手</h2><p>"
     "第一步：在「上传实拍素材入库」里选好品类，把电脑里的产品实拍图或视频选进来；页面会自动识别画面内容。<br/>"
@@ -753,6 +756,11 @@ PAGE_HTML = (
     "function refresh(){var gen=++uiGen.refresh;"
     "fetch('/api/state').then(function(r){return r.json();}).then(function(d){"
     "if(gen!==uiGen.refresh){return;}"
+    "var stale=document.getElementById('code-stale');"
+    "if(stale){if(d.stale_code){stale.style.display='block';"
+    "stale.textContent='控制台代码已更新到 '+d.code_version+'，当前窗口运行的还是 v'+d.version"
+    "+'：请关闭这个控制台窗口后重新启动，再刷新本页（不重启看到的仍是旧版页面）。';}"
+    "else{stale.style.display='none';}}"
     "applyCategories(d.categories);"
     "applyPlatforms(d.platforms);"
     "applyRecallRules(d.recall_rules);"
@@ -1237,6 +1245,24 @@ def resolve_require_vision(root: str | Path | None = None) -> bool:
     return str(raw).strip().lower() not in _FALSY_WORDS
 
 
+def _read_disk_version(project_root: Path | None) -> str:
+    """读仓库 ``pyproject.toml`` 里的版本号；读不到（非源码运行）时返回空串。
+
+    运行中的进程在 import 时就把 ``pulse.__version__`` 定格了：改完代码没重启时，
+    磁盘上的版本比内存里新，页面却还是旧代码。控制台据此提示"关掉重开"，
+    避免用户对着旧页面验证新修复（2026-12-14 的真实事故：1.23.37 的旧进程
+    仍在 8765 上服务，用户以为 1.23.39 的修复没有生效）。
+    """
+    if project_root is None:
+        return ""
+    try:
+        text = (Path(project_root) / "pyproject.toml").read_text(encoding="utf-8")
+        data = tomllib.loads(text)
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("project", {}).get("version", "") or "")
+
+
 class MediaConsoleApp:
     """控制台的后端用例层（可脱离 HTTP 单独测试）。"""
 
@@ -1267,6 +1293,8 @@ class MediaConsoleApp:
         self._state_lock = threading.RLock()
         # 描述器：优先视觉模型；未配置或调用失败时退回基础信息描述
         root = Path(env_root) if env_root else None
+        #: 仓库根（读磁盘上的 pyproject.toml，用来发现"运行中的进程还是旧代码"）
+        self.project_root = root
         #: 可选品类目录：来自 RAG 库现有目录，决定下拉框与模型的可选范围
         self._catalog: CategoryCatalog = load_categories(self.rag_root)
         #: 素材清单缓存：按 asset_id 找图（缩略图/预览/编辑）原来每次都重扫 490 个描述文件，
@@ -1377,11 +1405,15 @@ class MediaConsoleApp:
             self._asset_payload(asset, now=reference, last_used=used_map.get(asset.asset_id))
             for asset in assets
         ]
+        disk_version = _read_disk_version(self.project_root)
         return {
             "brand": capacity.brand,
             # 版本号给启动器用：它据此判断"端口上那个控制台是不是同一版代码"，
             # 避免双击两次留下两个监听同一端口的旧进程（2026-09-15 的真实事故）。
             "version": __version__,
+            # 磁盘上的版本（读 pyproject.toml）：与运行中版本不一致时页面提示重启
+            "code_version": disk_version,
+            "stale_code": bool(disk_version) and disk_version != __version__,
             "config": {
                 "cooldown_days": self.config.cooldown_days,
                 "capacity_red_threshold": self.config.capacity_red_threshold,
