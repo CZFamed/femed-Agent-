@@ -2709,3 +2709,86 @@ def test_concurrent_ticket_purge_does_not_break_dict_iteration(tmp_path) -> None
     assert errors == []
     assert not [key for key in app._vision_tickets if key.startswith("stale-")]
     assert app._vision_tickets, "并发清理不能把未过期的凭据也清掉"
+
+
+def test_caption_language_choices_survive_state_refresh() -> None:
+    """刷新状态（上传/保存/导出后都会触发）不能把用户选的语言与双语段位重置。"""
+    start = PAGE_HTML.index("function applyCaptionLanguages(list)")
+    end = PAGE_HTML.index("function applyPlatforms", start)
+    body = PAGE_HTML[start:end]
+    assert "var keepLang=sel.value;" in body
+    assert "if(keepLang){sel.value=keepLang;}" in body
+    assert "keepA||'en'" in body and "keepB||'zh'" in body
+
+
+def test_editor_ignores_response_for_another_asset() -> None:
+    """打开素材 B 时，素材 A 迟到的描述响应不能写进 B 的编辑框。"""
+    start = PAGE_HTML.index("function openEditor(id)")
+    end = PAGE_HTML.index("function closeEditor", start)
+    body = PAGE_HTML[start:end]
+    assert "var gen=++uiGen.editor;" in body
+    assert "if(gen!==uiGen.editor||editingId!==id){return;}" in body
+
+
+def test_describe_ignores_response_for_replaced_file() -> None:
+    """换图后，上一张图的识别结果与视觉凭据不能再写进当前上传表单。"""
+    start = PAGE_HTML.index("function describeFile()")
+    end = PAGE_HTML.index(
+        "document.getElementById('upload').querySelector('input[name=file]')", start
+    )
+    body = PAGE_HTML[start:end]
+    assert "var gen=++uiGen.describe;" in body
+    assert "runDescribe(file,gen)" in body
+    assert "if(gen!==uiGen.describe){return true;}" in body, "旧文件的查重结果作废"
+    assert "if(gen!==uiGen.describe){return;}" in body, "旧文件的识别结果作废"
+
+
+def test_caption_request_is_tied_to_the_recall_it_was_started_for() -> None:
+    """生成短文期间重新召回，旧请求的响应不能回写新一批素材的面板。"""
+    start = PAGE_HTML.index("document.getElementById('caption-btn').addEventListener")
+    end = PAGE_HTML.index("document.getElementById('caption-copy')", start)
+    body = PAGE_HTML[start:end]
+    assert "var recall=lastRecall;var gen=++uiGen.caption;" in body
+    assert "if(gen!==uiGen.caption||lastRecall!==recall){return;}" in body
+    assert "if(btn.disabled){return;}" in body and "btn.disabled=true;" in body
+
+
+def test_recall_ignores_out_of_order_response() -> None:
+    """连点两次召回时，先发后到的旧响应不能覆盖最新召回的槽位。"""
+    start = PAGE_HTML.index("document.getElementById('recall').addEventListener('submit'")
+    end = PAGE_HTML.index("document.getElementById('pick-all')", start)
+    body = PAGE_HTML[start:end]
+    assert "var gen=++uiGen.recall;" in body
+    assert "if(gen!==uiGen.recall){return;}" in body
+    assert "uiGen.caption++;" in body, "新召回要作废还在路上的旧短文请求"
+
+
+def test_export_and_vision_check_ignore_double_clicks() -> None:
+    """导出与视觉自检在请求期间要禁用按钮，避免同一次操作被重复提交。"""
+    start = PAGE_HTML.index("document.getElementById('export-btn').addEventListener")
+    end = PAGE_HTML.index("document.getElementById('export-open').addEventListener", start)
+    body = PAGE_HTML[start:end]
+    assert "if(btn.disabled){return;}btn.disabled=true;" in body
+    assert "btn.disabled=false;" in body
+
+    start = PAGE_HTML.index("document.getElementById('vision-check-btn').addEventListener")
+    end = PAGE_HTML.index("document.getElementById('caption-bilingual')", start)
+    body = PAGE_HTML[start:end]
+    assert "if(btn.disabled){return;}btn.disabled=true;" in body
+    assert "btn.disabled=false;" in body
+
+
+def test_rules_dialog_ignores_response_for_another_platform() -> None:
+    """换平台后，旧平台的规则读取响应不能覆盖当前平台的自定义规则表单。"""
+    start = PAGE_HTML.index("function openRules()")
+    end = PAGE_HTML.index("function closeRules", start)
+    body = PAGE_HTML[start:end]
+    assert "var gen=++uiGen.rules;" in body
+    assert "if(gen!==uiGen.rules){return;}" in body
+
+
+def test_page_defines_generation_tokens_for_async_handlers() -> None:
+    assert (
+        "var uiGen={refresh:0,editor:0,describe:0,caption:0,recall:0,rules:0,vision:0,export:0};"
+        in PAGE_HTML
+    )
