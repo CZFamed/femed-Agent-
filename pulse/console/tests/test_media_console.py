@@ -356,6 +356,36 @@ def test_sub_process_select_allows_empty_singleton_category() -> None:
     assert "<select name='process' id='process-select' required>" in PAGE_HTML, "品类仍然必选"
 
 
+def test_caption_success_does_not_overwrite_export_status() -> None:
+    """生成短文成功时只能刷新按钮状态，不能重写导出状态栏。
+
+    2026-12-14 的 BUG：先点「导出选中的素材」，状态栏显示"已导出 N 个文件到 …"；
+    再点「按该平台模式生成短文」，生成结束（可能等很久）时旧代码调 `syncPickState()`，
+    把状态栏改回"已勾选 7 / 8 张素材…"，看起来就像导出被撤销、页面回退了。
+    """
+    start = PAGE_HTML.index("document.getElementById('caption-btn').addEventListener")
+    end = PAGE_HTML.index("document.getElementById('caption-copy')")
+    segment = PAGE_HTML[start:end]
+    assert "syncPickButtons();" in segment, "生成结束应当只刷新按钮"
+    assert "syncPickState();" not in segment, "生成结束不许重写导出状态栏"
+
+
+def test_export_status_survives_pick_state_sync() -> None:
+    """导出结果与勾选签名要被记住；勾选集合没变时，状态栏必须恢复导出提示。"""
+    assert "exportedStatusText=status.textContent" in PAGE_HTML, "导出成功要记住结果文案"
+    assert "exportedSig=selectionSig();" in PAGE_HTML, "导出成功要记住当时的勾选集合"
+
+    start = PAGE_HTML.index("function syncPickState()")
+    end = PAGE_HTML.index("function renderExportButton", start)
+    body = PAGE_HTML[start:end]
+    assert "if(exportedStatusText&&selectionSig()===exportedSig)" in body, (
+        "勾选集合未变时必须恢复导出成功提示，而不是改回「已勾选…」"
+    )
+    assert body.index("exportedStatusText='';") < body.index("已勾选"), (
+        "只有确认勾选变了、放弃导出文案之后，才允许显示「已勾选…」"
+    )
+
+
 def test_state_exposes_category_options(tmp_path) -> None:
     app = make_app(tmp_path)
     categories = app.state()["categories"]
